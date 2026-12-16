@@ -1,13 +1,14 @@
 import math
 import random
 import re
+import time
 from collections import defaultdict
 from typing import Any, Iterable, List, Optional, Union, cast
 
 import einops
 import numpy as np
 import torch
-from jaxtyping import Int
+from jaxtyping import Float, Int
 from rich import print as rprint
 from rich.table import Table
 from sae_lens import SAE, HookedSAETransformer
@@ -24,7 +25,7 @@ from sae_dashboard.components import (
 )
 from sae_dashboard.data_parsing_fns import (
     get_features_table_data,
-    get_logits_table_data,
+    get_logits_table_data_batch,
 )
 from sae_dashboard.feature_data import FeatureData
 from sae_dashboard.feature_data_generator import FeatureDataGenerator
@@ -38,7 +39,7 @@ from sae_dashboard.transformer_lens_wrapper import (
     ActivationConfig,
     TransformerLensWrapper,
 )
-from sae_dashboard.utils_fns import FeatureStatistics
+from sae_dashboard.utils_fns import FeatureStatistics, batched_histogram_counts
 
 
 class FeatureDataGeneratorFactory:
@@ -149,6 +150,8 @@ class SaeVisRunner:
         # model.to(self.cfg.device)
         # encoder = encoder.to(self.cfg.device)
         time_logs = defaultdict(float)
+        # Peak GPU memory allocated during each stage (verbose only), to help choose batch sizes
+        peak_mem_logs: dict[str, int] = defaultdict(int)
 
         features_list = self.handle_features(self.cfg.features, encoder)
         feature_batches = self.get_feature_batches(features_list)
@@ -180,8 +183,23 @@ class SaeVisRunner:
         all_consolidated_dfa_results = {
             feature_idx: {} for feature_idx in self.cfg.features
         }
+
         # For each batch of features: get new data and update global data storage objects
         # TODO: We should write out json files with the results as this runs rather than storing everything in memory
+        def lap(task: str) -> None:
+            # Per-stage wall time for the verbose summary table
+            nonlocal t_last
+            if self.cfg.verbose and torch.cuda.is_available():
+                torch.cuda.synchronize()
+                peak_mem_logs[task] = max(
+                    peak_mem_logs[task], torch.cuda.max_memory_allocated()
+                )
+                torch.cuda.reset_peak_memory_stats()
+            now = time.perf_counter()
+            time_logs[task] += now - t_last
+            t_last = now
+
+        t_last = time.perf_counter()
         for features in feature_batches:
             # model and sae activations calculations.
 
@@ -194,6 +212,7 @@ class SaeVisRunner:
                 corrcoef_encoder,
                 batch_dfa_results,
             ) = feature_data_generator.get_feature_data(features, progress)
+            lap("forward passes, encode, correlations")
 
             # Get the logits of all features (i.e. the directions this feature writes to the logit output)
             logits = einops.einsum(
@@ -203,6 +222,7 @@ class SaeVisRunner:
             ).to(self.device)
 
             # ! Get stats (including quantiles, which will be useful for the prompt-centric visualisation)
+            lap("logits")
             feature_stats = FeatureStatistics.create(
                 data=einops.rearrange(all_feat_acts, "b s feats -> feats (b s)"),
                 batch_size=self.cfg.quantile_feature_batch_size,
@@ -216,6 +236,7 @@ class SaeVisRunner:
             # We're using `cfg.feature_centric_layout` to figure out what data we'll need to calculate during this function
             layout = self.cfg.feature_centric_layout
 
+            lap("feature statistics")
             feature_tables_data = get_features_table_data(
                 feature_out_dir=feature_out_dir,
                 corrcoef_neurons=corrcoef_neurons,
@@ -229,72 +250,39 @@ class SaeVisRunner:
                 for feature_idx, feature_data in batch_dfa_results.items():
                     all_consolidated_dfa_results[feature_idx].update(feature_data)
 
-            for i, (feat, logit_vector) in enumerate(zip(features, logits)):
+            # Mask for tokens to ignore (by ID and by position). It only depends on the tokens, so build it once.
+            lap("feature tables")
+            ignore_tokens_mask = self.get_ignore_tokens_mask(tokens).to(
+                all_feat_acts.device
+            )
+            n_tokens_total = ignore_tokens_mask.numel()
+
+            # Logits histograms, logits tables and activation histograms for the whole feature batch at once.
+            # These match the per-feature `from_data` / `get_logits_table_data` calls exactly.
+            logits_histograms = self.get_logits_histograms(
+                logits, layout.logits_hist_cfg.n_bins  # type: ignore
+            )
+            logits_tables = get_logits_table_data_batch(
+                logits, n_rows=layout.logits_table_cfg.n_rows  # type: ignore
+            )
+            acts_histograms = self.get_acts_histograms(
+                all_feat_acts,
+                ignore_tokens_mask,
+                n_bins=layout.act_hist_cfg.n_bins,  # type: ignore
+                n_tokens_total=n_tokens_total,
+            )
+
+            lap("histograms, logits tables")
+            for i, feat in enumerate(features):
                 feature_data_dict[feat].feature_tables_data = FeatureTablesData(
                     **{k: v[i] for k, v in feature_tables_data.items()}  # type: ignore
                 )
-
-                # Get logits histogram data (no title)
-                feature_data_dict[feat].logits_histogram_data = (
-                    LogitsHistogramData.from_data(
-                        data=logit_vector.to(
-                            torch.float32
-                        ),  # need this otherwise fails on MPS
-                        n_bins=layout.logits_hist_cfg.n_bins,  # type: ignore
-                        tickmode="5 ticks",
-                        title=None,
-                    )
-                )
-
-                # Get data for feature activations histogram (including the title!)
-                feat_acts = all_feat_acts[..., i]
-
-                # Create a mask for tokens to ignore based on both ID and position
-                ignore_tokens_mask = torch.ones_like(tokens, dtype=torch.bool)
-                if self.cfg.ignore_tokens:
-                    valid_ignore_tokens = [
-                        t for t in self.cfg.ignore_tokens if t is not None
-                    ]
-                    if valid_ignore_tokens:
-                        ignore_tokens_mask &= ~torch.isin(
-                            tokens,
-                            torch.tensor(
-                                valid_ignore_tokens,
-                                dtype=tokens.dtype,
-                                device=tokens.device,
-                            ),
-                        )
-                if self.cfg.ignore_positions:
-                    ignore_positions_mask = torch.ones_like(tokens, dtype=torch.bool)
-                    ignore_positions_mask[:, self.cfg.ignore_positions] = False
-                    ignore_tokens_mask &= ignore_positions_mask
-
-                # Move the mask to the same device as feat_acts
-                ignore_tokens_mask = ignore_tokens_mask.to(feat_acts.device)
+                feature_data_dict[feat].logits_histogram_data = logits_histograms[i]
+                feature_data_dict[feat].acts_histogram_data = acts_histograms[i]
+                feature_data_dict[feat].logits_table_data = logits_tables[i]
 
                 # set any masked positions to 0
-                masked_feat_acts = feat_acts * ignore_tokens_mask
-
-                # Apply the mask to feat_acts
-                nonzero_feat_acts = masked_feat_acts[masked_feat_acts > 0]
-                frac_nonzero = nonzero_feat_acts.numel() / masked_feat_acts.numel()
-
-                feature_data_dict[feat].acts_histogram_data = (
-                    ActsHistogramData.from_data(
-                        data=nonzero_feat_acts.to(
-                            torch.float32
-                        ),  # need this otherwise fails on MPS
-                        n_bins=layout.act_hist_cfg.n_bins,  # type: ignore
-                        tickmode="5 ticks",
-                        title=f"ACTIVATIONS<br>DENSITY = {frac_nonzero:.3%}",
-                    )
-                )
-
-                # Create a MiddlePlotsData object from this, and add it to the dict
-                feature_data_dict[feat].logits_table_data = get_logits_table_data(
-                    logit_vector=logit_vector,
-                    n_rows=layout.logits_table_cfg.n_rows,  # type: ignore
-                )
+                masked_feat_acts = all_feat_acts[..., i] * ignore_tokens_mask
 
                 # ! Calculate all data for the right-hand visualisations, i.e. the sequences
 
@@ -327,6 +315,7 @@ class SaeVisRunner:
                     progress[1].update(1)
 
             # ! Return the output, as a dict of FeatureData items
+            lap("sequences")
             new_feature_data = SaeVisData(
                 cfg=self.cfg,
                 feature_data_dict=feature_data_dict,
@@ -343,9 +332,15 @@ class SaeVisRunner:
         # If verbose, then print the output
         if self.cfg.verbose:
             total_time = sum(time_logs.values())
-            table = Table("Task", "Time", "Pct %")
+            table = Table("Task", "Time", "Pct %", "Peak GPU")
             for task, duration in time_logs.items():
-                table.add_row(task, f"{duration:.2f}s", f"{duration/total_time:.1%}")
+                peak = peak_mem_logs.get(task)
+                table.add_row(
+                    task,
+                    f"{duration:.2f}s",
+                    f"{duration/total_time:.1%}",
+                    f"{peak / 2**30:.2f} GiB" if peak else "-",
+                )
             rprint(table)
 
         sae_vis_data.cfg = self.cfg
@@ -354,6 +349,93 @@ class SaeVisRunner:
         sae_vis_data.encoder = encoder
 
         return sae_vis_data
+
+    def get_ignore_tokens_mask(self, tokens: Tensor) -> Tensor:
+        """True where a token position counts (not an ignored token ID or position)."""
+        ignore_tokens_mask = torch.ones_like(tokens, dtype=torch.bool)
+        if self.cfg.ignore_tokens:
+            valid_ignore_tokens = [t for t in self.cfg.ignore_tokens if t is not None]
+            if valid_ignore_tokens:
+                ignore_tokens_mask &= ~torch.isin(
+                    tokens,
+                    torch.tensor(
+                        valid_ignore_tokens,
+                        dtype=tokens.dtype,
+                        device=tokens.device,
+                    ),
+                )
+        if self.cfg.ignore_positions:
+            ignore_positions_mask = torch.ones_like(tokens, dtype=torch.bool)
+            ignore_positions_mask[:, self.cfg.ignore_positions] = False
+            ignore_tokens_mask &= ignore_positions_mask
+        return ignore_tokens_mask
+
+    @staticmethod
+    def _feature_chunk_size(n_per_feature: int) -> int:
+        # Bound the temporaries of the batched histograms (~20 bytes per element) to ~1.25 GiB.
+        return max(1, (1 << 26) // max(1, n_per_feature))
+
+    def get_logits_histograms(
+        self, logits: Float[Tensor, "feats d_vocab"], n_bins: int
+    ) -> list[LogitsHistogramData]:
+        """`LogitsHistogramData.from_data(logit_vector, ...)` for every feature, computed in batches."""
+        out: list[LogitsHistogramData] = []
+        chunk = self._feature_chunk_size(logits.shape[-1])
+        for start in range(0, logits.shape[0], chunk):
+            counts, mins, maxs, n_valid = batched_histogram_counts(
+                logits[start : start + chunk], n_bins=n_bins
+            )
+            for c, mn, mx, n in zip(counts, mins, maxs, n_valid):
+                out.append(
+                    LogitsHistogramData()
+                    if n == 0
+                    else LogitsHistogramData.from_bar_heights(
+                        bar_heights=c,
+                        min_value=mn,
+                        max_value=mx,
+                        n_bins=n_bins,
+                        tickmode="5 ticks",
+                        title=None,
+                    )
+                )
+        return out
+
+    def get_acts_histograms(
+        self,
+        all_feat_acts: Float[Tensor, "batch seq feats"],
+        ignore_tokens_mask: Tensor,
+        n_bins: int,
+        n_tokens_total: int,
+    ) -> list[ActsHistogramData]:
+        """
+        `ActsHistogramData.from_data` over each feature's positive (unmasked) activations, with the density title,
+        for every feature, computed in batches.
+        """
+        out: list[ActsHistogramData] = []
+        n_feats = all_feat_acts.shape[-1]
+        flat_acts = all_feat_acts.reshape(-1, n_feats)
+        flat_mask = ignore_tokens_mask.reshape(-1, 1)
+        chunk = self._feature_chunk_size(flat_acts.shape[0])
+        for start in range(0, n_feats, chunk):
+            masked = (flat_acts[:, start : start + chunk] * flat_mask).T
+            counts, mins, maxs, n_valid = batched_histogram_counts(
+                masked, n_bins=n_bins, valid=masked > 0
+            )
+            for c, mn, mx, n in zip(counts, mins, maxs, n_valid):
+                frac_nonzero = n / n_tokens_total
+                out.append(
+                    ActsHistogramData()
+                    if n == 0
+                    else ActsHistogramData.from_bar_heights(
+                        bar_heights=c,
+                        min_value=mn,
+                        max_value=mx,
+                        n_bins=n_bins,
+                        tickmode="5 ticks",
+                        title=f"ACTIVATIONS<br>DENSITY = {frac_nonzero:.3%}",
+                    )
+                )
+        return out
 
     def set_seeds(self) -> None:
         if self.cfg.seed is not None:

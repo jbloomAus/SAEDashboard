@@ -63,6 +63,12 @@ class NeuronpediaRunnerConfig:
     ignore_high_activation_norm_multiple: Optional[float] = None
     # Show position 0 in sequences. For models without a BOS, where position 0 is text.
     show_first_token: bool = False
+    # Device for the correlated neurons / features sums. None keeps them on the CPU (byte-identical to
+    # earlier versions); a GPU is much faster but can change the last rounded digit of a correlation.
+    corrcoef_device: Optional[str] = None
+    # GiB of GPU memory for keeping the model's activations on the GPU between feature batches, instead of
+    # writing them to the on-disk activation cache and reading them back for every batch. 0 disables it.
+    activation_cache_gpu_gb: float = 0.0
 
     # A saved [n_prompts, n_tokens_in_prompt] token tensor to use as the prompts, for
     # example chat-formatted text. The dataset path is then only the export label.

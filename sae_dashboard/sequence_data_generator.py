@@ -163,17 +163,25 @@ class SequenceDataGenerator:
         indices = k_largest_indices(
             feat_acts, k=self.seq_cfg.top_acts_group_size, buffer=buffer
         ).cpu()
-        indices_dict = {f"TOP ACTIVATIONS<br>MAX = {feat_acts.max():.3f}": indices}
+        max_act = feat_acts.max().item()
+        indices_dict = {f"TOP ACTIVATIONS<br>MAX = {max_act:.3f}": indices}
 
         # Get all possible indices. Note, we need to be able to look 1 back (feature activation on prev token is needed for
         # computing loss effect on this token)
         if self.seq_cfg.n_quantiles > 0:
-            quantiles = torch.linspace(
-                0, feat_acts.max().item(), self.seq_cfg.n_quantiles + 1
-            )
-            for i in range(self.seq_cfg.n_quantiles - 1, -1, -1):
-                lower, upper = quantiles[i : i + 2].tolist()
-                pct = ((feat_acts >= lower) & (feat_acts <= upper)).float().mean()
+            quantiles = torch.linspace(0, max_act, self.seq_cfg.n_quantiles + 1)
+            bounds = [
+                quantiles[i : i + 2].tolist()
+                for i in range(self.seq_cfg.n_quantiles - 1, -1, -1)
+            ]
+            # Fraction of tokens in each interval, with one device sync for all of them
+            pcts = torch.stack(
+                [
+                    ((feat_acts >= lower) & (feat_acts <= upper)).float().mean()
+                    for lower, upper in bounds
+                ]
+            ).tolist()
+            for (lower, upper), pct in zip(bounds, pcts):
                 indices = random_range_indices(
                     feat_acts,
                     k=self.seq_cfg.quantile_group_size,
@@ -325,10 +333,12 @@ class SequenceDataGenerator:
             [0] + [len(indices) for indices in indices_dict.values()]
         ).tolist()
 
-        feat_logits = feat_logits.cpu()
-        feat_acts_coloring = feat_acts_coloring.cpu()
-        token_ids = token_ids.cpu()
-        indices_bold = indices_bold.cpu()
+        # One transfer per tensor instead of one per row. Gather the token logits on the logits' device so we
+        # don't copy the whole vocab row to the CPU.
+        token_logits_list = feat_logits[token_ids.to(feat_logits.device)].tolist()
+        feat_acts_list = feat_acts_coloring.tolist()
+        token_ids_list = token_ids.tolist()
+        indices_bold_list = indices_bold.tolist()
 
         if self.cfg.perform_ablation_experiments:
             raise NotImplementedError(
@@ -361,11 +371,12 @@ class SequenceDataGenerator:
             for group_idx, group_name in enumerate(indices_dict.keys()):
                 seq_data = [
                     SequenceData(
-                        original_index=int(indices_bold[i, 0].item()),
-                        token_ids=token_ids[i].tolist(),
-                        feat_acts=[round(f, 4) for f in feat_acts_coloring[i].tolist()],
-                        token_logits=feat_logits[token_ids[i]].tolist(),
-                        qualifying_token_index=int(indices_bold[i, 1].item()),
+                        original_index=int(indices_bold_list[i][0]),
+                        token_ids=token_ids_list[i],
+                        # round(0.0, 4) is 0.0, so skip the call for the (many) zeros
+                        feat_acts=[round(f, 4) if f else f for f in feat_acts_list[i]],
+                        token_logits=token_logits_list[i],
+                        qualifying_token_index=int(indices_bold_list[i][1]),
                     )
                     for i in range(
                         group_sizes_cumsum[group_idx], group_sizes_cumsum[group_idx + 1]

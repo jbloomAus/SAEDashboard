@@ -3,6 +3,7 @@ import gc
 import importlib
 import json
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple, Union, cast
@@ -31,6 +32,7 @@ from sae_dashboard.components_config import (
 )
 
 # from sae_dashboard.data_writing_fns import save_feature_centric_vis
+from sae_dashboard.feature_data_generator import clear_device_activation_cache
 from sae_dashboard.hook_utils import convert_model_name_tl_to_hf
 from sae_dashboard.layout import SaeVisLayoutConfig
 from sae_dashboard.neuronpedia.neuronpedia_converter import NeuronpediaConverter
@@ -74,6 +76,14 @@ HTML_ANOMALIES = {
     "Ċ": "\n",
     "ĉ": "\t",
 }
+
+
+def write_text_atomic(path: str, text: str) -> None:
+    """Write ``text`` to ``path`` through a temporary file, so ``path`` never holds a partial write."""
+    tmp_path = f"{path}.tmp-{os.getpid()}"
+    with open(tmp_path, "w") as f:
+        f.write(text)
+    os.replace(tmp_path, path)
 
 
 def get_sae_loader(loader_name: str):
@@ -1054,10 +1064,13 @@ class NeuronpediaRunner:
                     ignore_positions=self.cfg.ignore_positions or [],
                     ignore_high_activation_norm_multiple=self.cfg.ignore_high_activation_norm_multiple,
                     show_first_token=self.cfg.show_first_token,
+                    corrcoef_device=self.cfg.corrcoef_device,
+                    activation_cache_gpu_gb=self.cfg.activation_cache_gpu_gb,
                     use_dfa=self.cfg.use_dfa,
                     use_huggingface=self.cfg.use_huggingface,
                 )
 
+                t_batch = time.perf_counter()
                 feature_data = SaeVisRunner(feature_vis_config_gpt).run(
                     encoder=self.sae,  # type: ignore
                     model=self.model,
@@ -1065,17 +1078,21 @@ class NeuronpediaRunner:
                     tokenizer=self.tokenizer if self.cfg.use_huggingface else None,
                 )
 
+                t_computed = time.perf_counter()
+
                 self.cfg.model_id = self.model_id
                 self.cfg.layer = self.layer
                 json_object = NeuronpediaConverter.convert_to_np_json(
                     self.model, feature_data, self.cfg, self.vocab_dict
                 )
-                with open(
-                    output_file,
-                    "w",
-                ) as f:
-                    f.write(json_object)
+                # Write to a temporary name and rename, so a batch file only exists once it is complete and
+                # the "skip batches whose file exists" resume never keeps a partial file.
+                write_text_atomic(output_file, json_object)
                 print(f"Output written to {output_file}")
+                print(
+                    f"Batch #{feature_batch_count} timings: compute {t_computed - t_batch:.2f}s, "
+                    f"convert + write {time.perf_counter() - t_computed:.2f}s"
+                )
 
                 logline = f"\n========== Completed Batch #{feature_batch_count} output: {output_file} ==========\n"
                 if self.cfg.use_wandb:
@@ -1088,6 +1105,7 @@ class NeuronpediaRunner:
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
+        clear_device_activation_cache()
         if self.cfg.use_wandb:
             wandb.sdk.finish()
 
@@ -1251,6 +1269,24 @@ def main():
         "--show-first-token",
         action="store_true",
         help="Show position 0 in sequences. Use for models without a BOS, where position 0 is text.",
+    )
+    parser.add_argument(
+        "--corrcoef-device",
+        type=str,
+        default=None,
+        help=(
+            "Device for the correlated neurons / features sums (default: CPU). A GPU is much faster, "
+            "but can change the last rounded digit of a correlation and the order of tied entries."
+        ),
+    )
+    parser.add_argument(
+        "--activation-cache-gpu-gb",
+        type=float,
+        default=0.0,
+        help=(
+            "GiB of GPU memory for keeping the model activations on the GPU between feature batches "
+            "instead of in the on-disk cache (default 0: off). Output is unchanged."
+        ),
     )
     parser.add_argument(
         "--tokens-path",
@@ -1460,6 +1496,8 @@ def main():
         layer=args.layer_num,
         ignore_high_activation_norm_multiple=args.ignore_high_activation_norm_multiple,
         show_first_token=args.show_first_token,
+        corrcoef_device=args.corrcoef_device,
+        activation_cache_gpu_gb=args.activation_cache_gpu_gb,
         tokens_path=args.tokens_path,
         free_unused_model_layers=args.free_unused_model_layers,
         output_neuronpedia_exports=args.output_neuronpedia_exports,

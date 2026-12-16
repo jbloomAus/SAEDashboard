@@ -36,6 +36,9 @@ class NpEncoder(json.JSONEncoder):
         return super(NpEncoder, self).default(o)
 
 
+OUT_OF_RANGE_TOKEN = "<|outofrange|>"
+
+
 class FeatureProcessor:
     """
     Class for processing feature data.
@@ -44,7 +47,8 @@ class FeatureProcessor:
     @staticmethod
     def round_list(to_round: List[float]) -> List[float]:
         """Round a list of floats to 5 decimal places."""
-        return list(np.round(to_round, 5))
+        # .tolist() gives Python floats / ints with the same values (and the same JSON) as the numpy scalars
+        return np.round(to_round, 5).tolist()
 
     @staticmethod
     def ensure_list(input_value: Any) -> List[Any]:
@@ -52,12 +56,8 @@ class FeatureProcessor:
         return [input_value] if not isinstance(input_value, list) else input_value
 
     @staticmethod
-    def to_str_tokens_safe(
-        model: ModelType, vocab_dict: Dict[int, str], tokens: Any
-    ) -> Any:
-        """Convert tokens to string tokens safely."""
-        OUT_OF_RANGE_TOKEN = "<|outofrange|>"
-
+    def vocab_max_index(model: Optional[ModelType], vocab_dict: Dict[int, str]) -> int:
+        """The largest token id that maps to a real token for this model."""
         # Get vocab size from the appropriate source
         model_cfg: Any = getattr(model, "cfg", None)
         model_config: Any = getattr(model, "config", None)
@@ -70,6 +70,22 @@ class FeatureProcessor:
         else:
             # Fallback to vocab_dict size
             vocab_max_index = len(vocab_dict) - 1
+        return vocab_max_index
+
+    @staticmethod
+    def to_str_tokens_safe(
+        model: Optional[ModelType],
+        vocab_dict: Dict[int, str],
+        tokens: Any,
+        vocab_max_index: Optional[int] = None,
+    ) -> Any:
+        """Convert tokens to string tokens safely.
+
+        Pass ``vocab_max_index`` (from :meth:`vocab_max_index`) when calling this in a loop:
+        looking it up on the model each call dominates the cost.
+        """
+        if vocab_max_index is None:
+            vocab_max_index = FeatureProcessor.vocab_max_index(model, vocab_dict)
 
         if isinstance(tokens, int):
             return (
@@ -128,27 +144,30 @@ class NeuronpediaConverter:
 
     @staticmethod
     def _process_features(
-        model: ModelType,
+        model: Optional[ModelType],
         data_dict: Dict[int, FeatureData],  # Update to use data_dict directly
         np_cfg: Union[NeuronpediaRunnerConfig, NeuronpediaVectorRunnerConfig],
         vocab_dict: Dict[int, str],
         original_vectors: Optional[torch.Tensor] = None,
+        vocab_max_index: Optional[int] = None,
     ) -> List[NeuronpediaDashboardFeature]:
         """Process all features and create NeuronpediaDashboardFeature objects."""
         features_outputs = []
+        if vocab_max_index is None:
+            vocab_max_index = FeatureProcessor.vocab_max_index(model, vocab_dict)
         for feature_index, feature_data in data_dict.items():
             feature_output = NeuronpediaDashboardFeature()
             feature_output.feature_index = feature_index
 
             NeuronpediaConverter._process_feature_tables(feature_output, feature_data)
             NeuronpediaConverter._process_feature_logits(
-                feature_output, feature_data, model, vocab_dict
+                feature_output, feature_data, model, vocab_dict, vocab_max_index
             )
             NeuronpediaConverter._process_feature_histograms(
                 feature_output, feature_data
             )
             NeuronpediaConverter._process_feature_activations(
-                feature_output, feature_data, model, vocab_dict
+                feature_output, feature_data, model, vocab_dict, vocab_max_index
             )
             NeuronpediaConverter._process_feature_decoder_weight_dist(
                 feature_output, feature_data
@@ -202,8 +221,9 @@ class NeuronpediaConverter:
     def _process_feature_logits(
         feature_output: NeuronpediaDashboardFeature,
         feature_data: FeatureData,
-        model: ModelType,
+        model: Optional[ModelType],
         vocab_dict: Dict[int, str],
+        vocab_max_index: Optional[int] = None,
     ) -> None:
         """Process feature logits data and update the feature output."""
         top_logits = FeatureProcessor.round_list(
@@ -215,13 +235,19 @@ class NeuronpediaConverter:
 
         feature_output.neg_str = FeatureProcessor.ensure_list(
             FeatureProcessor.to_str_tokens_safe(
-                model, vocab_dict, feature_data.logits_table_data.bottom_token_ids
+                model,
+                vocab_dict,
+                feature_data.logits_table_data.bottom_token_ids,
+                vocab_max_index,
             )
         )
         feature_output.neg_values = bottom_logits
         feature_output.pos_str = FeatureProcessor.ensure_list(
             FeatureProcessor.to_str_tokens_safe(
-                model, vocab_dict, feature_data.logits_table_data.top_token_ids
+                model,
+                vocab_dict,
+                feature_data.logits_table_data.top_token_ids,
+                vocab_max_index,
             )
         )
         feature_output.pos_values = top_logits
@@ -272,10 +298,13 @@ class NeuronpediaConverter:
     def _process_feature_activations(
         feature_output: NeuronpediaDashboardFeature,
         feature_data: FeatureData,
-        model: ModelType,
+        model: Optional[ModelType],
         vocab_dict: Dict[int, str],
+        vocab_max_index: Optional[int] = None,
     ) -> None:
         """Process feature activations data and update the feature output."""
+        if vocab_max_index is None:
+            vocab_max_index = FeatureProcessor.vocab_max_index(model, vocab_dict)
         activations = []
         for sequence_group in feature_data.sequence_data.seq_group_data:
             bin_min, bin_max, bin_contains = (
@@ -298,6 +327,7 @@ class NeuronpediaConverter:
                         model,
                         vocab_dict,
                         feature_output.feature_index,
+                        vocab_max_index=vocab_max_index,
                     )
                     activations.append(activation)
 
@@ -332,10 +362,11 @@ class NeuronpediaConverter:
         bin_max: float,
         bin_contains: float,
         feature_data: FeatureData,
-        model: ModelType,
+        model: Optional[ModelType],
         vocab_dict: Dict[int, str],
         feature_index: int,
         activation_thresholds: Optional[dict[int, float | int]] = None,
+        vocab_max_index: Optional[int] = None,
     ) -> NeuronpediaDashboardActivation:
         """Create a NeuronpediaDashboardActivation object from sequence data."""
         activation = NeuronpediaDashboardActivation()
@@ -364,8 +395,10 @@ class NeuronpediaConverter:
                 activation.dfa_maxValue = 0
                 activation.dfa_targetIndex = -1
 
+        if vocab_max_index is None:
+            vocab_max_index = FeatureProcessor.vocab_max_index(model, vocab_dict)
         activation.tokens = [
-            FeatureProcessor.to_str_tokens_safe(model, vocab_dict, token_id)
+            OUT_OF_RANGE_TOKEN if token_id > vocab_max_index else vocab_dict[token_id]
             for token_id in sequence.token_ids
         ]
         activation.values = FeatureProcessor.round_list(sequence.feat_acts)

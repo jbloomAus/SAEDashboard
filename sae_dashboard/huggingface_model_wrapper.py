@@ -282,6 +282,12 @@ class HuggingFaceModelWrapper(nn.Module):
                     f"Cannot find attention module in layer {hook_info.layer_index}"
                 )
 
+        # Any other hook type: the parser has already resolved the module path, and
+        # ``parse_huggingface_hook`` surfaces unrecognised suffixes as a hook_type precisely so the
+        # wrapper can decide whether it knows how to handle it. Resolve the path it handed us.
+        elif hook_info.hf_module_path:
+            return get_submodule_by_path(self.model, hook_info.hf_module_path)
+
         else:
             raise NotImplementedError(
                 f"Hook type '{hook_type}' is not yet supported for HuggingFace models"
@@ -314,6 +320,18 @@ def to_resid_direction_hf(
     hook_type = model.primary_hook_info.hook_type
 
     if "resid" in hook_type or "_out" in hook_type or "hook_mlp_in" in hook_type:
+        return direction
+
+    # A hook named by MODULE PATH rather than by TransformerLens convention yields a hook_type no
+    # substring above matches (e.g. ``hook_pre_feedforward_layernorm``, a sublayer input). Decide it
+    # by WIDTH: a direction already d_model wide is in residual space and needs no transformation.
+    # This is only safe because z-space (attention hook_z) directions cannot reach this function:
+    # sae_vis_runner refuses DFA when use_huggingface is set. If HF-path DFA is added, this check
+    # needs an explicit z-space branch.
+    if (
+        model.primary_hook_info.hf_module_path
+        and direction.shape[-1] == model.W_U.shape[0]
+    ):
         return direction
 
     # For other hook types, we would need to apply transformations

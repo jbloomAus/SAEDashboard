@@ -126,6 +126,32 @@ def get_logits_table_data(
     return logits_table_data
 
 
+def get_logits_table_data_batch(
+    logits: Float[Tensor, "feats d_vocab"], n_rows: int  # noqa: F821
+) -> list[LogitsTableData]:
+    """
+    Batched `get_logits_table_data`: one top-k and one bottom-k over the whole feature batch, and one device
+    transfer, instead of two top-k calls per feature.
+    """
+    logits32 = logits.float()
+    k = min(n_rows, logits32.shape[-1])
+    top = logits32.topk(k=k, dim=-1, largest=True)
+    bottom = logits32.topk(k=k, dim=-1, largest=False)
+    top_values = utils.to_numpy(top.values).tolist()
+    top_ids = utils.to_numpy(top.indices).tolist()
+    bottom_values = utils.to_numpy(bottom.values).tolist()
+    bottom_ids = utils.to_numpy(bottom.indices).tolist()
+    return [
+        LogitsTableData(
+            bottom_logits=bottom_values[i],
+            bottom_token_ids=bottom_ids[i],
+            top_logits=top_values[i],
+            top_token_ids=top_ids[i],
+        )
+        for i in range(logits32.shape[0])
+    ]
+
+
 # @torch.inference_mode()
 # def get_feature_data(
 #     encoder: AutoEncoder,
