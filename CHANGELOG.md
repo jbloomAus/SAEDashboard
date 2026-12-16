@@ -1,10 +1,144 @@
 # CHANGELOG
 
+## v0.9.0 (2026-12-16)
+
+### Fix
+
+* fix: fix CI, decode byte-level vocab strings in HTML dashboards (#75)
+
+* fix: decode byte-level vocab strings in HTML dashboards
+
+get_decode_html_safe_fn() maps token ids to raw vocab strings. For
+byte-level BPE tokenizers (GPT-2, Qwen, Llama 3) any token with a
+non-ASCII byte shows up as mapped bytes in the HTML dashboards written by
+save_feature_centric_vis() / save_prompt_centric_vis(), e.g. &#34;èĻ½çĦ¶&#34;
+instead of &#34;虽然&#34; or &#34;ĠcafÃ©&#34; instead of &#34; café&#34;.
+
+Decode those tokens with decode_byte_level_token(), the same helper the
+Neuronpedia runners use since 2c0c910. Whitespace is kept in its
+&#34;Ġ&#34;/&#34;Ċ&#34;/&#34;ĉ&#34; form, and pure-ASCII tokens are untouched, so HTML_ANOMALIES
+renders spaces and newlines exactly as before.
+
+Fixes #34
+
+Submitted by Phuderoso (human maintainer), with help from AI agents. Reproduced and tested locally before submission.
+
+* chore: fix pyright errors so CI reaches the test step
+
+CI has been failing at `pyright .` (134 errors on main, 135 here), so
+pytest never ran.
+
+- Annotate HF models/tokenizers as PreTrainedModel /
+  PreTrainedTokenizerBase instead of the AutoModelForCausalLM /
+  AutoTokenizer factory classes.
+- Add missing parameter/return annotations (hook_utils, HF wrapper,
+  to_tokens shim, test fixtures).
+- Use getattr/cast where attributes are guarded by hasattr or by the
+  use_huggingface flag; replace monkey-patching assignments with setattr.
+- Replace os.system(&#34;rm -rf ...&#34;) with shutil.rmtree(..., ignore_errors=True).
+- test_byte_level_tokens: narrow decode() result to str.
+
+No behavior changes intended.
+
+* chore: pin torchaudio to the torch 2.7 series
+
+decode-clt requires torchaudio&gt;=2.0.1 with no upper bound, so CI resolved
+torchaudio 2.11.0 (built for torch 2.11 / CUDA 13) next to torch 2.7.1.
+transformers 5 imports torchaudio when it is installed, so importing
+sae_dashboard failed with libcudart.so.13 and pytest could not load conftest.
+
+* chore: cap pyarrow below 26 to stay compatible with numpy&lt;2
+
+transformer-lens caps numpy&lt;2, and pyarrow 26 needs numpy&gt;=2 at import
+without declaring it.
+
+Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;
+
+* fix: read the SAE hook name from cfg.metadata in the DFA check
+
+sae-lens 6 moved hook_name under cfg.metadata, so use_dfa=True raised
+AttributeError on standard SAEs. Fall back to cfg.hook_name for wrappers
+that still keep it there (e.g. the CLT layer wrapper).
+
+Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;
+
+* chore: update sae_vis integration test for the sae-lens 6 API
+
+ActivationsStore.from_sae now requires the dataset (older versions read
+it from the SAE config, which names openwebtext for this SAE), and
+hook_name moved under cfg.metadata. No assertions changed.
+
+Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;
+
+---------
+
+Co-authored-by: ai-agent &lt;ai-agent@noreply.invalid&gt;
+Co-authored-by: Claude &lt;noreply@anthropic.com&gt;
+Co-authored-by: Johnny Lin &lt;hijohnnylin@gmail.com&gt; ([`23d1eb0`](https://github.com/jbloomAus/SAEDashboard/commit/23d1eb05beb2c2b7683ecbbf5a6124c3a86d01fe))
+
+* fix: models with no ignore tokens ([`90546f3`](https://github.com/jbloomAus/SAEDashboard/commit/90546f31cfc88692cc7bf1d1ddbd3768ff613746))
+
+### Unknown
+
+* Fix CI lint: drop an unused variable, apply black, type the acceptance test config
+
+The unused &#34;outputs&#34; in HuggingFaceModelWrapper.forward failed flake8 (F841). Three files
+were not black-formatted. Typing common_config as dict[str, Any] clears its pyright errors.
+
+Co-authored-by: Cursor &lt;cursoragent@cursor.com&gt; ([`51f841a`](https://github.com/jbloomAus/SAEDashboard/commit/51f841a1e51a9c7d4143b403507e0d2096a11182))
+
+* Add show_first_token and tokens_path, and decode byte-level vocabs in Neuronpedia exports
+
+show_first_token keeps the first token in dashboards, for models without a BOS.
+
+tokens_path feeds pre-built prompts (e.g. chat-formatted text) instead of tokenizing a dataset.
+
+Byte-level vocabs (GPT-2, Qwen, Llama 3) store bytes as mapped characters, so CJK and other
+non-ASCII tokens were exported as strings like &#34;èĻ½çĦ¶&#34;. The runners now decode them to real
+text (&#34;虽然&#34;). Partial UTF-8 characters become U+FFFD, as decode() does. Special tokens, and
+tokens that decode to NUL, stay as they are.
+
+Co-authored-by: Cursor &lt;cursoragent@cursor.com&gt; ([`2c0c910`](https://github.com/jbloomAus/SAEDashboard/commit/2c0c910b448ec3a1a298d7acf45c96c70395ed81))
+
+* require neuronpedia_model_name if using neuronpedia_export ([`0b14c35`](https://github.com/jbloomAus/SAEDashboard/commit/0b14c35b5414ac2bafeb4f58aea2f39c02531aa0))
+
+* model override for saedashboard ([`db4839a`](https://github.com/jbloomAus/SAEDashboard/commit/db4839a41116d729fc9f43c1878e7b8b157748ea))
+
+* fix hook parsing for transformers ([`73e5630`](https://github.com/jbloomAus/SAEDashboard/commit/73e563065e93079ff9ee305622f1bfc5fe401ff6))
+
+* augment neuronpedia runner to combine conversion script ([`3ea1249`](https://github.com/jbloomAus/SAEDashboard/commit/3ea1249ac0e31c3f8433c6c270c40d4e3bec9169))
+
+* update packages, disable folding for topk ([`0ca8768`](https://github.com/jbloomAus/SAEDashboard/commit/0ca8768bab19e0a39a98ae832422dca2501d2866))
+
+* fix free_unused_model_layers ([`1b0ce7a`](https://github.com/jbloomAus/SAEDashboard/commit/1b0ce7a02f2f99eb3701e235c4f6832e11a4829e))
+
+* Merge pull request #73 from jbloomAus/hf
+
+feat: support temporal SAE, hf transformers ([`68c581a`](https://github.com/jbloomAus/SAEDashboard/commit/68c581aec9baa5885718caa5ddbf6c2b54d56671))
+
+* Merge remote-tracking branch &#39;origin/main&#39; into hf ([`a06bbc9`](https://github.com/jbloomAus/SAEDashboard/commit/a06bbc9e5237b303af9f2c4f479cdbbbbefd53b3))
+
+* optimization: free unused layers in model to save VRAM ([`e320410`](https://github.com/jbloomAus/SAEDashboard/commit/e320410d4bc9a76f459ae6e8a0b6093dc28448a4))
+
 ## v0.8.0 (2026-04-24)
 
 ### Feature
 
 * feat: option to filter out outlier activations, fix: support SAELens converter for non-transcoders ([`cc0122f`](https://github.com/jbloomAus/SAEDashboard/commit/cc0122f163877270da767922d321cb66adb28939))
+
+* feat: hf support ([`cbc2cd7`](https://github.com/jbloomAus/SAEDashboard/commit/cbc2cd7e59d4c8a098333ca5c43b9512fc738c25))
+
+### Unknown
+
+* add HF compat ([`6bc514b`](https://github.com/jbloomAus/SAEDashboard/commit/6bc514ba6bacafaa52bc8d0f45beac4cc7c63741))
+
+* allow custom converter for non-hf ([`c45828b`](https://github.com/jbloomAus/SAEDashboard/commit/c45828b630ab0039f7b1eaea7e67c4cb3bea1a20))
+
+* fixed linting ([`9aac156`](https://github.com/jbloomAus/SAEDashboard/commit/9aac15698d2005a6ee932db1adb0217e720bea46))
+
+* added dashboard generation test for temporal SAE ([`63a0762`](https://github.com/jbloomAus/SAEDashboard/commit/63a076297d6a3f5515cf54a14bf58dd99bba86c5))
+
+* integrated temporal sae in feature data generator ([`2a3efaf`](https://github.com/jbloomAus/SAEDashboard/commit/2a3efafe64fa58676dec4d6c9b0a8b4b92240045))
 
 ## v0.7.3 (2025-10-11)
 
