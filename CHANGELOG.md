@@ -1,5 +1,25 @@
 # CHANGELOG
 
+## v1.0.1 (2026-12-16)
+
+### Fix
+
+* fix: save_prompt_centric_vis (#51) (#77)
+
+- get_prompt_data: read activations from the dict TransformerLensWrapper
+  returns; take resid_post from blocks.{L}.hook_resid_post (added as an
+  auxiliary hook point when needed)
+- Use encoder.encode(...)[..., feature_idx] since sae_lens 6 has no
+  get_feature_acts_subset; cast dtype/device to match W_U
+- Drop the BOS position added by tokenizer.encode so feature acts and
+  scores line up with tokenizer.tokenize(prompt) and seq_pos
+- SequenceData: don&#39;t zero out loss/logit lists for PromptConfig, which
+  broke the prompt length check and hid the computed prompt data
+- save_prompt_centric_vis: honour the metric argument
+- Add test_save_prompt_centric_vis
+
+Co-authored-by: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`d670056`](https://github.com/jbloomAus/SAEDashboard/commit/d670056aa4f83bdd4f7a9b43bf159e3564429993))
+
 ## v1.0.0 (2026-12-16)
 
 ### Breaking
