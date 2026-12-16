@@ -86,13 +86,6 @@ class NeuronpediaRunnerConfig:
     # If true, we load a SkipTranscoder (inherits from Transcoder) instead.
     use_skip_transcoder: bool = False
 
-    # CLT (Cross-Layer Transcoder) specific parameters
-    use_clt: bool = False
-    clt_layer_idx: Optional[int] = None
-    clt_dtype: str = ""
-    # Optional filename for CLT weights (supports .safetensors or .pt). If empty, default search order will be used.
-    clt_weights_filename: str = ""
-
     # Optional sae_lens loader/converter name used when loading SAEs from
     # HuggingFace (passed to SAE.from_pretrained's `converter` arg). Accepts a
     # short registry name from sae_lens' NAMED_PRETRAINED_SAE_LOADERS

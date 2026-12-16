@@ -48,8 +48,8 @@ class FeatureDataGenerator:
                     "DFA (Direct Feature Attribution) is not yet supported for HuggingFace models. "
                     "Please use TransformerLens (use_huggingface=False) for DFA."
                 )
-            # sae-lens 6 moved hook_name under cfg.metadata; wrappers such as
-            # the CLT layer wrapper still keep it on cfg directly.
+            # sae-lens 6 moved hook_name under cfg.metadata; older configs and
+            # custom encoders may still keep it on cfg directly.
             enc_cfg = encoder.cfg
             hook_name = getattr(enc_cfg, "hook_name", None) or getattr(
                 getattr(enc_cfg, "metadata", None), "hook_name", None
