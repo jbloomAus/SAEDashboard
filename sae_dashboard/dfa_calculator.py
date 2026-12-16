@@ -103,7 +103,9 @@ class DFACalculator:
 
         decomposed_z_cat = attn_weights_bcast * v_cat.unsqueeze(1)
 
-        W_enc_selected = self.sae.W_enc[:, feature_indices]  # [d_model, num_indices]
+        W_enc_selected = self.sae.W_enc[:, feature_indices].to(
+            device=v_cat.device, dtype=v_cat.dtype
+        )  # [d_model, num_indices]
 
         per_src_pos_dfa = einops.einsum(
             decomposed_z_cat,
@@ -125,7 +127,9 @@ class DFACalculator:
             v, "batch src_pos n_heads d_head -> batch src_pos (n_heads d_head)"
         )
 
-        W_enc_selected = self.sae.W_enc[:, feature_indices]  # [d_model, num_indices]
+        W_enc_selected = self.sae.W_enc[:, feature_indices].to(
+            device=v_cat.device, dtype=v_cat.dtype
+        )  # [d_model, num_indices]
 
         # Initialize the result tensor
         n_prompts, seq_len, _ = v_cat.shape

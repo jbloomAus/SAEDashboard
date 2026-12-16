@@ -1,68 +1,74 @@
+"""
+Generate Neuronpedia ``batch-*.json`` dashboards for a ``VectorSet``.
+
+A vector's activation is its dot product with the model's activation at the VectorSet's hook,
+which can be any TransformerLens hook whose width matches the vectors (see
+``sae_dashboard.vector_set``). Supports activation thresholds, chat-template prefixes and DFA
+(``attn.hook_z`` only).
+
+CLI::
+
+    python -m sae_dashboard.neuronpedia.neuronpedia_vector_runner \\
+        --vector-set-path vectors.json --dataset-path monology/pile-uncopyrighted \\
+        --output-dir out/ [--hook-point blocks.5.mlp.hook_post] [--use-dfa]
+"""
+
 import argparse
 import gc
-import json
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Set, Tuple
+from typing import Dict, Optional
 
 import numpy as np
 import torch
 import wandb
 import wandb.sdk
-from matplotlib import colors
-from sae_lens import ActivationsStore
-from tqdm import tqdm
 from transformer_lens import HookedTransformer
 
-from sae_dashboard.components_config import (
-    ActsHistogramConfig,
-    Column,
-    FeatureTablesConfig,
-    LogitsHistogramConfig,
-    LogitsTableConfig,
-    SequencesConfig,
+from sae_dashboard.hook_directions import expected_hook_width, hook_layer
+from sae_dashboard.neuronpedia.dashboard_runner_utils import (
+    DEFAULT_FALLBACK_DEVICE,
+    OUT_OF_RANGE_TOKEN,
+    RUN_SETTINGS_FILE,
+    add_prefix_suffix_to_tokens,
+    build_vocab_dict,
+    dashboard_layout,
+    generate_unique_tokens,
+    load_or_generate_tokens,
+    make_output_dir,
+    make_token_store,
+    resolve_devices,
+    special_token_ids,
+    write_run_settings,
 )
-
-# from sae_dashboard.data_writing_fns import save_feature_centric_vis
-from sae_dashboard.layout import SaeVisLayoutConfig
 from sae_dashboard.neuronpedia.neuronpedia_converter import NeuronpediaConverter
+from sae_dashboard.neuronpedia.neuronpedia_runner import HTML_ANOMALIES
 from sae_dashboard.neuronpedia.neuronpedia_runner_config import (
     NeuronpediaVectorRunnerConfig,
 )
-from sae_dashboard.neuronpedia.vector_set import VectorSet
-from sae_dashboard.utils_fns import (
-    decode_byte_level_token,
-    has_duplicate_rows,
-    is_byte_level_tokenizer,
-)
+from sae_dashboard.utils_fns import has_duplicate_rows
+from sae_dashboard.vector_set import VectorSet
 from sae_dashboard.vector_vis_data import VectorVisConfig
 from sae_dashboard.vector_vis_runner import VectorVisRunner
 
 # set TOKENIZERS_PARALLELISM to false to avoid warnings
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-RUN_SETTINGS_FILE = "run_settings.json"
-OUT_OF_RANGE_TOKEN = "<|outofrange|>"
 
-BG_COLOR_MAP = colors.LinearSegmentedColormap.from_list(
-    "bg_color_map", ["white", "darkorange"]
-)
+__all__ = [
+    "HTML_ANOMALIES",
+    "OUT_OF_RANGE_TOKEN",
+    "RUN_SETTINGS_FILE",
+    "NeuronpediaVectorRunner",
+    "NeuronpediaVectorRunnerConfig",
+    "VectorSet",
+    "main",
+]
 
-
-DEFAULT_FALLBACK_DEVICE = "cpu"
-
-# TODO: add more anomalies here
-HTML_ANOMALIES = {
-    "âĢĶ": "—",
-    "âĢĵ": "–",
-    "âĢľ": "“",
-    "âĢĿ": "”",
-    "âĢĺ": "‘",
-    "âĢĻ": "’",
-    "âĢĭ": " ",  # TODO: this is actually zero width space
-    "Ġ": " ",
-    "Ċ": "\n",
-    "ĉ": "\t",
+_DTYPES = {
+    "float16": torch.float16,
+    "float32": torch.float32,
+    "bfloat16": torch.bfloat16,
 }
 
 
@@ -73,114 +79,38 @@ class NeuronpediaVectorRunner:
         cfg: NeuronpediaVectorRunnerConfig,
     ):
         self.cfg = cfg
+        self.vector_set = vector_set
+        self.prepend_tokens_length: Optional[int] = None
 
         self._setup_devices()
+        self._configure_dtypes()
+        self._print_configuration()
 
-        # Load vectors and create VectorSet object
-        self.vector_set = vector_set
-
-        # Convert vectors to specified dtype if provided
-        if self.cfg.vector_dtype != "":
-            if self.cfg.vector_dtype == "float16":
-                self.vector_set.vectors = self.vector_set.vectors.to(
-                    dtype=torch.float16
-                )
-            elif self.cfg.vector_dtype == "float32":
-                self.vector_set.vectors = self.vector_set.vectors.to(
-                    dtype=torch.float32
-                )
-            elif self.cfg.vector_dtype == "bfloat16":
-                self.vector_set.vectors = self.vector_set.vectors.to(
-                    dtype=torch.bfloat16
-                )
-            else:
-                raise ValueError(
-                    f"Unsupported dtype: {self.cfg.vector_dtype}, we support float16, float32, bfloat16"
-                )
-
-        # If we didn't override dtype, then use float32 as default for vectors
-        if self.cfg.vector_dtype == "":
-            print("Using default vector dtype: float32")
-            self.cfg.vector_dtype = "float32"
-        else:
-            print(f"Using specified vector dtype: {self.cfg.vector_dtype}")
-
-        if self.cfg.model_dtype == "":
-            self.cfg.model_dtype = "float32"
-
-        print(f"SAE Device: {self.cfg.vector_device}")
-        print(f"Model Device: {self.cfg.model_device}")
-        print(f"Model Num Devices: {self.cfg.model_n_devices}")
-        print(f"Activation Store Device: {self.cfg.activation_store_device}")
-        print(f"Dataset Path: {self.cfg.huggingface_dataset_path}")
-        print(f"Forward Pass size: {self.cfg.n_tokens_in_prompt}")
-
-        # number of tokens
-        n_tokens_total = self.cfg.n_prompts_total * self.cfg.n_tokens_in_prompt
-        print(f"Total number of tokens: {n_tokens_total}")
-        print(f"Total number of contexts (prompts): {self.cfg.n_prompts_total}")
-
-        # TODO: figure out the best way to handle this for VectorSets
-        # get the sae's cfg and check if it has from pretrained kwargs
-        # with open(f"{self.cfg.sae_path}/cfg.json", "r") as f:
-        # sae_cfg_json = self.vector_set.cfg.to_dict()
-        # sae_from_pretrained_kwargs = sae_cfg_json.get("from_pretrained_kwargs", {})
-        # print("SAE Config on disk:")
-        # print(json.dumps(sae_cfg_json, indent=2))
-        # if sae_from_pretrained_kwargs != {}:
-        #     print("SAE has from_pretrained_kwargs", sae_from_pretrained_kwargs)
-        # else:
-        #     print(
-        #         "SAE does not have from_pretrained_kwargs. Standard TransformerLens Loading"
-        #     )
-
-        # self.sae.cfg.dataset_path = self.cfg.huggingface_dataset_path
-        # self.sae.cfg.context_size = self.cfg.n_tokens_in_prompt
-
-        print(f"Vector DType: {self.cfg.vector_dtype}")
-        print(f"Model DType: {self.cfg.model_dtype}")
-
-        # Initialize Model
         self.model_id = self.vector_set.cfg.model_name
         self.cfg.model_id = self.model_id
         self.layer = self.vector_set.cfg.hook_layer
         self.cfg.layer = self.layer
-        self.model = HookedTransformer.from_pretrained(
-            model_name=self.model_id,
-            device=self.cfg.model_device,
-            n_devices=self.cfg.model_n_devices or 1,
-            **self.vector_set.cfg.model_from_pretrained_kwargs,
-            dtype=self.cfg.model_dtype,
-        )
+        self.model = self._load_model()
+        self._validate_hook()
 
-        # Initialize Activations Store
-        # defaults here are copied from the SAE code path
-        self.activations_store = ActivationsStore(
+        self.activations_store = make_token_store(
             model=self.model,
-            dataset=self.cfg.huggingface_dataset_path,
-            streaming=True,
-            hook_name=self.vector_set.hook_point,
-            hook_layer=self.vector_set.hook_layer,  # type: ignore
+            dataset_path=self.cfg.huggingface_dataset_path,
+            hook_name=self.vector_set.cfg.hook_name,
             hook_head_index=self.vector_set.hook_head_index,
-            context_size=self.cfg.n_tokens_in_prompt,
             d_in=self.vector_set.cfg.d_in,
-            n_batches_in_buffer=16,  # apparently this doesn't matter
-            total_training_tokens=10**9,
-            store_batch_size_prompts=8,  # apparently this doesn't matter either
-            train_batch_size_tokens=4096,
-            prepend_bos=True,
-            normalize_activations="none",
-            device=torch.device(self.cfg.activation_store_device or "cpu"),
+            context_size=self.cfg.n_tokens_in_prompt,
+            prepend_bos=self.cfg.prepend_bos,
+            device=self.cfg.activation_store_device or "cpu",
             dtype=self.cfg.vector_dtype,
         )
-        self.cached_activations_dir = Path(
-            f"./cached_activations/{self.model_id}_{self.vector_set.cfg.hook_name}_{self.cfg.n_prompts_total}prompts"
+        self.cached_activations_dir = (
+            Path(
+                f"./cached_activations/{self.model_id}_{self.vector_set.cfg.hook_name}_{self.cfg.n_prompts_total}prompts"
+            )
+            if self.cfg.cache_activations
+            else None
         )
-
-        # override the number of context tokens if we specified one
-        # this is useful because sometimes the default context tokens is too large for us to quickly generate
-        if self.cfg.n_tokens_in_prompt is not None:
-            self.activations_store.context_size = self.cfg.n_tokens_in_prompt
 
         if not os.path.exists(cfg.outputs_dir):
             os.makedirs(cfg.outputs_dir)
@@ -188,367 +118,244 @@ class NeuronpediaVectorRunner:
 
         self.vocab_dict = self.get_vocab_dict()
 
-    def _setup_devices(self):
-        """Device setup for vector runner"""
+    # ------------------------------------------------------------------
+    # Setup
+    # ------------------------------------------------------------------
+    def _setup_devices(self) -> None:
+        devices = resolve_devices(
+            self.cfg.vector_device,
+            self.cfg.model_device,
+            self.cfg.model_n_devices,
+            self.cfg.activation_store_device,
+        )
+        self.cfg.vector_device = devices.encoder
+        self.cfg.model_device = devices.model
+        self.cfg.model_n_devices = devices.model_n_devices
+        self.cfg.activation_store_device = devices.activation_store
+        print(f"Device Count: {devices.device_count}")
 
-        # Get device defaults. But if we have overrides, then use those.
-        device_count = 1
+    def _configure_dtypes(self) -> None:
+        if self.cfg.vector_dtype == "":
+            print("Using default vector dtype: float32")
+            self.cfg.vector_dtype = "float32"
+        else:
+            print(f"Using specified vector dtype: {self.cfg.vector_dtype}")
+        if self.cfg.vector_dtype not in _DTYPES:
+            raise ValueError(
+                f"Unsupported dtype: {self.cfg.vector_dtype}, we support float16, float32, bfloat16"
+            )
+        self.vector_set.to(
+            device=self.cfg.vector_device, dtype=_DTYPES[self.cfg.vector_dtype]
+        )
+        if self.cfg.model_dtype == "":
+            self.cfg.model_dtype = "float32"
 
-        # Set correct device, use multi-GPU if we have it
-        if torch.backends.mps.is_available():
-            self.cfg.vector_device = self.cfg.vector_device or "mps"
-            self.cfg.model_device = self.cfg.model_device or "mps"
-            self.cfg.model_n_devices = self.cfg.model_n_devices or 1
-            self.cfg.activation_store_device = self.cfg.activation_store_device or "mps"
-        elif torch.cuda.is_available():
-            device_count = torch.cuda.device_count()
-            if device_count > 1:
-                self.cfg.vector_device = (
-                    self.cfg.vector_device or f"cuda:{device_count - 1}"
-                )
-                self.cfg.model_n_devices = self.cfg.model_n_devices or (
-                    device_count - 1
-                )
-            else:
-                self.cfg.vector_device = self.cfg.vector_device or "cuda"
-            self.cfg.model_device = self.cfg.model_device or "cuda"
-            self.cfg.vector_device = self.cfg.vector_device or "cuda"
-            self.cfg.activation_store_device = (
-                self.cfg.activation_store_device or "cuda"
+    def _print_configuration(self) -> None:
+        print(f"Vector Device: {self.cfg.vector_device}")
+        print(f"Model Device: {self.cfg.model_device}")
+        print(f"Model Num Devices: {self.cfg.model_n_devices}")
+        print(f"Activation Store Device: {self.cfg.activation_store_device}")
+        print(f"Dataset Path: {self.cfg.huggingface_dataset_path}")
+        print(f"Forward Pass size: {self.cfg.n_tokens_in_prompt}")
+        n_tokens_total = self.cfg.n_prompts_total * self.cfg.n_tokens_in_prompt
+        print(f"Total number of tokens: {n_tokens_total}")
+        print(f"Total number of contexts (prompts): {self.cfg.n_prompts_total}")
+        print(f"Vector DType: {self.cfg.vector_dtype}")
+        print(f"Model DType: {self.cfg.model_dtype}")
+
+    def _load_model(self) -> HookedTransformer:
+        from_pretrained_kwargs = dict(self.vector_set.cfg.model_from_pretrained_kwargs)
+        if from_pretrained_kwargs:
+            print(
+                f"Model from_pretrained_kwargs (from VectorSet): {from_pretrained_kwargs}"
             )
         else:
-            self.cfg.vector_device = self.cfg.vector_device or "cpu"
-            self.cfg.model_device = self.cfg.model_device or "cpu"
-            self.cfg.model_n_devices = self.cfg.model_n_devices or 1
-            self.cfg.activation_store_device = self.cfg.activation_store_device or "cpu"
+            print("VectorSet has no model_from_pretrained_kwargs: standard loading")
+        return HookedTransformer.from_pretrained(
+            model_name=self.model_id,
+            device=self.cfg.model_device,
+            n_devices=self.cfg.model_n_devices or 1,
+            **from_pretrained_kwargs,
+            dtype=self.cfg.model_dtype,
+        )
 
-        print(f"Device Count: {device_count}")
+    def _validate_hook(self) -> None:
+        hook_name = self.vector_set.cfg.hook_name
+        if hook_name not in self.model.hook_dict:
+            raise ValueError(f"Hook {hook_name!r} not found in model {self.model_id}")
+        layer = hook_layer(hook_name)
+        if layer is not None and layer != self.vector_set.cfg.hook_layer:
+            raise ValueError(
+                f"hook_layer={self.vector_set.cfg.hook_layer} doesn't match hook {hook_name!r}"
+            )
+        width = expected_hook_width(hook_name, self.model)
+        if width is not None and width != self.vector_set.cfg.d_in:
+            raise ValueError(
+                f"Vectors have d_in={self.vector_set.cfg.d_in}, but hook {hook_name!r} has "
+                f"width {width}. The activation is the dot product with the activation at the "
+                "hook, so they must match."
+            )
+        if self.cfg.use_dfa and not hook_name.endswith("hook_z"):
+            raise ValueError(f"DFA is only supported for hook_z, got {hook_name!r}")
 
     def create_output_directory(self) -> str:
-        """
-        Creates the output directory for storing generated features.
-
-        Returns:
-            Path: The path to the created output directory.
-        """
-        outputs_subdir = f"{self.model_id}_{self.vector_set.cfg.hook_name}"
-        outputs_dir = Path(self.cfg.outputs_dir).joinpath(outputs_subdir)
-        if outputs_dir.exists() and outputs_dir.is_file():
-            raise ValueError(
-                f"Error: Output directory {outputs_dir.as_posix()} exists and is a file."
-            )
-        outputs_dir.mkdir(parents=True, exist_ok=True)
-        return str(outputs_dir)
-
-    def hash_tensor(self, tensor: torch.Tensor) -> Tuple[int, ...]:
-        return tuple(tensor.cpu().numpy().flatten().tolist())
-
-    def generate_tokens(
-        self,
-        activations_store: ActivationsStore,
-        n_prompts: int = 4096 * 6,
-    ) -> torch.Tensor:
-        all_tokens_list = []
-        unique_sequences: Set[Tuple[int, ...]] = set()
-        pbar = tqdm(range(n_prompts // activations_store.store_batch_size_prompts))
-
-        prepend_tokens = None
-        if (
-            self.cfg.prepend_chat_template_text is not None
-            and self.model.tokenizer is not None
-        ):
-            print(
-                f"Prepending chat template text: {self.cfg.prepend_chat_template_text}"
-            )
-            prepend_tokens = torch.tensor(
-                self.model.tokenizer(
-                    self.cfg.prepend_chat_template_text, add_special_tokens=False
-                ).input_ids
-            ).to(activations_store.device)
-            self.prepend_tokens_length = prepend_tokens.shape[0]
-
-        for _ in pbar:
-            batch_tokens = activations_store.get_batch_tokens()
-            if self.cfg.shuffle_tokens:
-                batch_tokens = batch_tokens[torch.randperm(batch_tokens.shape[0])]
-
-            # Check for duplicates and only add unique sequences
-            for seq in batch_tokens:
-                seq_hash = self.hash_tensor(seq)
-                if seq_hash not in unique_sequences:
-                    unique_sequences.add(seq_hash)
-                    # if we prepend chat template text, then we need to remove the BOS token from the sequence
-                    if prepend_tokens is not None:
-                        all_tokens_list.append(
-                            torch.cat(
-                                [prepend_tokens.unsqueeze(0), seq[1:].unsqueeze(0)],
-                                dim=1,
-                            )[
-                                :, : activations_store.context_size
-                            ]  # trim it back to the context size
-                        )
-                    else:
-                        all_tokens_list.append(seq.unsqueeze(0))
-
-            # Early exit if we've collected enough unique sequences
-            if len(all_tokens_list) >= n_prompts:
-                break
-
-        all_tokens = torch.cat(all_tokens_list, dim=0)[:n_prompts]
-        if self.cfg.shuffle_tokens:
-            all_tokens = all_tokens[torch.randperm(all_tokens.shape[0])]
-
-        return all_tokens
-
-    def add_prefix_suffix_to_tokens(self, tokens: torch.Tensor) -> torch.Tensor:
-        original_length = tokens.shape[1]
-
-        # return tokens if no prefix or suffix
-        if self.cfg.prefix_str is None and self.cfg.suffix_str is None:
-            return tokens
-
-        # generate tokens for the prefix and suffix
-        prefix_tokens = (
-            self.model.tokenizer.encode(self.cfg.prefix_str)  # type: ignore
-            if self.cfg.prefix_str is not None
-            else []
-        )
-        suffix_tokens = (
-            self.model.tokenizer.encode(self.cfg.suffix_str)  # type: ignore
-            if self.cfg.suffix_str is not None
-            else []
+        """Creates ``{outputs_dir}/{model}_{hook}`` for the batch files."""
+        return make_output_dir(
+            self.cfg.outputs_dir, f"{self.model_id}_{self.vector_set.cfg.hook_name}"
         )
 
-        # Calculate how many tokens to keep from the original
-        keep_length = original_length - len(prefix_tokens) - len(suffix_tokens)
+    # ------------------------------------------------------------------
+    # Tokens & vocab
+    # ------------------------------------------------------------------
+    def _chat_template_tokens(self) -> Optional[torch.Tensor]:
+        if self.cfg.prepend_chat_template_text is None or self.model.tokenizer is None:
+            return None
+        print(f"Prepending chat template text: {self.cfg.prepend_chat_template_text}")
+        prepend_tokens = torch.tensor(
+            self.model.tokenizer(
+                self.cfg.prepend_chat_template_text, add_special_tokens=False
+            ).input_ids
+        )
+        self.prepend_tokens_length = int(prepend_tokens.shape[0])
+        return prepend_tokens
 
-        if keep_length <= 0:
-            raise ValueError("Prefix and suffix are too long for the given tokens.")
+    def generate_tokens(self, n_prompts: int = 4096 * 6) -> torch.Tensor:
+        return generate_unique_tokens(
+            self.activations_store,
+            n_prompts,
+            shuffle=self.cfg.shuffle_tokens,
+            prepend_tokens=self._chat_template_tokens(),
+            replace_first_token=self.cfg.prepend_bos,
+        )
 
-        # Trim original tokens
-        tokens = tokens[:, :keep_length]
-
-        if self.cfg.prefix_str:
-            prefix = torch.tensor(prefix_tokens).to(tokens.device)
-            prefix_repeated = prefix.unsqueeze(0).repeat(tokens.shape[0], 1)
-            # if sae.cfg.prepend_bos, then add that before the suffix
-            tokens = torch.cat([prefix_repeated, tokens], dim=1)
-
-        if self.cfg.suffix_str:
-            suffix = torch.tensor(suffix_tokens).to(tokens.device)
-            suffix_repeated = suffix.unsqueeze(0).repeat(tokens.shape[0], 1)
-            tokens = torch.cat([tokens, suffix_repeated], dim=1)
-
-        # check length hasn't changed
-        if tokens.shape[1] != original_length:
-            raise ValueError(
-                f"Token length changed: expected {original_length}, got {tokens.shape[1]}"
-            )
-        return tokens
-
-    def get_feature_batches(self):
-        # Simplified batching for vectors
-        n_vectors = self.vector_set.cfg.d_vectors
-        vector_indices = list(range(n_vectors))
-
-        # Divide into batches
-        n_subarrays = np.ceil(n_vectors / self.cfg.n_vectors_at_a_time).astype(int)
-        batches = np.array_split(vector_indices, n_subarrays)
-        return [x.tolist() for x in batches]
-
-    def get_tokens(self):
+    def get_tokens(self) -> torch.Tensor:
         tokens_file = f"{self.cfg.outputs_dir}/tokens_{self.cfg.n_prompts_total}.pt"
-        if os.path.isfile(tokens_file):
-            print("Tokens exist, loading them.")
-            tokens = torch.load(tokens_file)
-        else:
-            print("Tokens don't exist, making them.")
-            tokens = self.generate_tokens(
-                self.activations_store,
-                self.cfg.n_prompts_total,
-            )
-            torch.save(
-                tokens,
-                tokens_file,
-            )
-
+        tokens = load_or_generate_tokens(
+            tokens_file, lambda: self.generate_tokens(self.cfg.n_prompts_total)
+        )
+        if self.prepend_tokens_length is None:
+            # Tokens were loaded from disk: still record the template length.
+            self._chat_template_tokens()
         if has_duplicate_rows(tokens):
             raise ValueError("Duplicate rows in tokens")
-
-        return tokens
+        return add_prefix_suffix_to_tokens(
+            tokens, self.model.tokenizer, self.cfg.prefix_str, self.cfg.suffix_str
+        )
 
     def get_vocab_dict(self) -> Dict[int, str]:
-        # get vocab
-        vocab_dict = self.model.tokenizer.vocab  # type: ignore
-        new_vocab_dict = {}
-        byte_level = is_byte_level_tokenizer(self.model.tokenizer)
-        # Byte-level vocabs are fully decoded; others only get HTML_ANOMALIES replaced.
-        for k, v in vocab_dict.items():  # type: ignore
-            if byte_level:
-                new_vocab_dict[v] = decode_byte_level_token(k)
-                continue
-            modified_key = k
-            for anomaly in HTML_ANOMALIES:
-                modified_key = modified_key.replace(anomaly, HTML_ANOMALIES[anomaly])
-            new_vocab_dict[v] = modified_key
-        vocab_dict = new_vocab_dict
-        # pad with blank tokens to the actual vocab size
-        for i in range(len(vocab_dict), self.model.cfg.d_vocab):
-            vocab_dict[i] = OUT_OF_RANGE_TOKEN
-        return vocab_dict
+        return build_vocab_dict(self.model.tokenizer, self.model.cfg.d_vocab)
 
-    # TODO: make this function simpler
-    def run(self):
-        run_settings_path = self.cfg.outputs_dir + "/" + RUN_SETTINGS_FILE
-        run_settings = self.cfg.__dict__
-        with open(run_settings_path, "w") as f:
-            json.dump(run_settings, f, indent=4)
+    def get_feature_batches(self) -> list[list[int]]:
+        n_vectors = self.vector_set.cfg.d_vectors
+        n_subarrays = int(np.ceil(n_vectors / self.cfg.n_vectors_at_a_time))
+        batches = np.array_split(list(range(n_vectors)), n_subarrays)
+        return [x.tolist() for x in batches]
 
-        wandb_cfg = self.cfg.__dict__
-        current_time = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    # ------------------------------------------------------------------
+    # Run
+    # ------------------------------------------------------------------
+    def _ignore_positions(self) -> list[int]:
+        positions = list(self.cfg.ignore_positions or [])
+        if self.prepend_tokens_length is not None:
+            positions.extend(
+                p for p in range(self.prepend_tokens_length) if p not in positions
+            )
+        return positions
+
+    def _vis_config(self, vector_indices: list[int]) -> VectorVisConfig:
+        return VectorVisConfig(
+            hook_point=self.vector_set.cfg.hook_name,
+            vector_indices=vector_indices,
+            minibatch_size_features=self.cfg.n_vectors_at_a_time,
+            minibatch_size_tokens=self.cfg.n_prompts_in_forward_pass,
+            quantile_feature_batch_size=self.cfg.quantile_vector_batch_size,
+            verbose=True,
+            device=self.cfg.vector_device or DEFAULT_FALLBACK_DEVICE,
+            feature_centric_layout=dashboard_layout(
+                self.cfg.n_quantiles,
+                self.cfg.top_acts_group_size,
+                self.cfg.quantile_group_size,
+            ),
+            perform_ablation_experiments=False,
+            dtype=self.cfg.vector_dtype,
+            cache_dir=self.cached_activations_dir,
+            ignore_tokens=special_token_ids(self.model.tokenizer),
+            ignore_positions=self._ignore_positions(),
+            ignore_thresholds=self.cfg.activation_thresholds,
+            use_dfa=self.cfg.use_dfa,
+            compute_neuron_correlations=self.cfg.compute_neuron_correlations,
+        )
+
+    def _run_batch(
+        self, batch_idx: int, vector_indices: list[int], tokens: torch.Tensor
+    ):
+        output_file = f"{self.cfg.outputs_dir}/batch-{batch_idx}.json"
+        if os.path.isfile(output_file):
+            print(
+                f"\n++++++++++ Skipping Batch #{batch_idx} output. File exists: {output_file} ++++++++++\n"
+            )
+            return
+        print(f"========== Running Batch #{batch_idx} ==========")
+
+        vector_data = VectorVisRunner(self._vis_config(vector_indices)).run(
+            encoder=self.vector_set, model=self.model, tokens=tokens
+        )
+        json_object = NeuronpediaConverter.convert_to_np_json(
+            self.model,
+            vector_data,
+            self.cfg,
+            self.vocab_dict,
+            (
+                self.vector_set.vectors
+                if self.cfg.include_original_vectors_in_output
+                else None
+            ),
+        )
+        with open(output_file, "w") as f:
+            f.write(json_object)
+        print(
+            f"\n========== Completed Batch #{batch_idx} output: {output_file} ==========\n"
+        )
+        if self.cfg.use_wandb:
+            wandb.log({"batch": batch_idx}, step=batch_idx)
+
+        del vector_data
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def run(self) -> None:
+        write_run_settings(self.cfg.outputs_dir, self.cfg.__dict__)
 
         if self.cfg.use_wandb:
+            current_time = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             wandb.init(
                 project="vector-dashboard-generation",
                 name=f"{self.model_id}_{self.vector_set.cfg.hook_name}_{current_time}",
                 save_code=True,
                 mode="online",
-                config=wandb_cfg,
+                config=self.cfg.__dict__,
             )
 
-        # Use number of vectors instead of features
         self.n_features = self.vector_set.cfg.d_vectors
-        assert self.n_features is not None  # for type narrowing
-
-        feature_idx = self.get_feature_batches()
-        if self.cfg.start_batch >= len(feature_idx):
+        feature_batches = self.get_feature_batches()
+        if self.cfg.start_batch >= len(feature_batches):
             print(
-                f"Start batch {self.cfg.start_batch} is greater than number of batches {len(feature_idx)}, exiting"
+                f"Start batch {self.cfg.start_batch} is greater than number of batches {len(feature_batches)}, exiting"
             )
-            exit()
+            return
 
         tokens = self.get_tokens()
-        tokens = self.add_prefix_suffix_to_tokens(tokens)
-
-        if self.activations_store is not None:
-            del self.activations_store
+        del self.activations_store
 
         with torch.no_grad():
-            for feature_batch_count, features_to_process in tqdm(
-                enumerate(feature_idx)
-            ):
-                if feature_batch_count < self.cfg.start_batch:
-                    feature_batch_count = feature_batch_count + 1
+            for batch_idx, vector_indices in enumerate(feature_batches):
+                if batch_idx < self.cfg.start_batch:
                     continue
-                if (
-                    self.cfg.end_batch is not None
-                    and feature_batch_count > self.cfg.end_batch
-                ):
-                    feature_batch_count = feature_batch_count + 1
+                if self.cfg.end_batch is not None and batch_idx > self.cfg.end_batch:
                     continue
+                self._run_batch(batch_idx, vector_indices, tokens)
 
-                output_file = f"{self.cfg.outputs_dir}/batch-{feature_batch_count}.json"
-                # if output_file exists, skip
-                if os.path.isfile(output_file):
-                    logline = f"\n++++++++++ Skipping Batch #{feature_batch_count} output. File exists: {output_file} ++++++++++\n"
-                    print(logline)
-                    continue
-
-                print(f"========== Running Batch #{feature_batch_count} ==========")
-
-                layout = SaeVisLayoutConfig(
-                    columns=[
-                        Column(
-                            SequencesConfig(
-                                stack_mode="stack-all",
-                                buffer=None,  # type: ignore
-                                compute_buffer=True,
-                                n_quantiles=self.cfg.n_quantiles,
-                                top_acts_group_size=self.cfg.top_acts_group_size,
-                                quantile_group_size=self.cfg.quantile_group_size,
-                            ),
-                            ActsHistogramConfig(),
-                            LogitsHistogramConfig(),
-                            LogitsTableConfig(),
-                            FeatureTablesConfig(n_rows=3),
-                        )
-                    ]
-                )
-
-                if self.prepend_tokens_length is not None:
-                    if self.cfg.ignore_positions is not None:
-                        self.cfg.ignore_positions.extend(
-                            range(self.prepend_tokens_length)
-                        )
-                    else:
-                        self.cfg.ignore_positions = list(
-                            range(self.prepend_tokens_length)
-                        )
-
-                vector_vis_config_gpt = VectorVisConfig(
-                    hook_point=self.vector_set.cfg.hook_name,
-                    vector_indices=features_to_process,
-                    minibatch_size_features=self.cfg.n_vectors_at_a_time,
-                    minibatch_size_tokens=self.cfg.n_prompts_in_forward_pass,
-                    quantile_feature_batch_size=self.cfg.quantile_vector_batch_size,
-                    verbose=True,
-                    device=self.cfg.vector_device or DEFAULT_FALLBACK_DEVICE,
-                    feature_centric_layout=layout,
-                    perform_ablation_experiments=False,
-                    dtype=self.cfg.vector_dtype,
-                    cache_dir=self.cached_activations_dir,
-                    ignore_tokens={
-                        tok_id
-                        for tok_id in (
-                            self.model.tokenizer.pad_token_id,  # type: ignore
-                            self.model.tokenizer.bos_token_id,  # type: ignore
-                            self.model.tokenizer.eos_token_id,  # type: ignore
-                        )
-                        if tok_id is not None
-                    },
-                    ignore_positions=self.cfg.ignore_positions or [],
-                    ignore_thresholds=self.cfg.activation_thresholds,
-                    use_dfa=self.cfg.use_dfa,
-                )
-
-                vector_data = VectorVisRunner(vector_vis_config_gpt).run(
-                    encoder=self.vector_set,
-                    model=self.model,
-                    tokens=tokens,
-                )
-
-                self.cfg.model_id = self.model_id
-                self.cfg.layer = self.layer
-                # add the original vectors if include_original_vectors_in_output is True
-                json_object = NeuronpediaConverter.convert_to_np_json(
-                    self.model,
-                    vector_data,
-                    self.cfg,
-                    self.vocab_dict,
-                    (
-                        self.vector_set.vectors
-                        if self.cfg.include_original_vectors_in_output
-                        else None
-                    ),
-                )
-                with open(
-                    output_file,
-                    "w",
-                ) as f:
-                    f.write(json_object)
-                print(f"Output written to {output_file}")
-
-                logline = f"\n========== Completed Batch #{feature_batch_count} output: {output_file} ==========\n"
-                if self.cfg.use_wandb:
-                    wandb.log(
-                        {"batch": feature_batch_count},
-                        step=feature_batch_count,
-                    )
-                # Clean up after each batch
-                del vector_data
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
         if self.cfg.use_wandb:
             wandb.sdk.finish()
 
@@ -557,20 +364,21 @@ def main():
     parser = argparse.ArgumentParser(
         description="Run Neuronpedia vector feature generation"
     )
-    # Required vector loading parameters
     parser.add_argument("--output-dir", required=True, help="Output directory")
     parser.add_argument(
         "--vector-names", nargs="+", help="Optional names for each vector"
     )
-
-    # Dataset parameters
     parser.add_argument(
         "--dataset-path", required=True, help="HuggingFace dataset path"
     )
-
-    # Vector set parameters
     parser.add_argument(
         "--vector-set-path", required=True, help="Path to the vector set JSON file"
+    )
+    parser.add_argument(
+        "--hook-point",
+        default=None,
+        help="Override the VectorSet's hook, e.g. blocks.5.mlp.hook_post or "
+        "blocks.5.attn.hook_z. Any TransformerLens hook whose width matches the vectors.",
     )
 
     # Token generation parameters
@@ -594,6 +402,13 @@ def main():
         action="store_false",
         dest="prepend_bos",
         help="Don't prepend BOS token to sequences",
+    )
+    parser.add_argument(
+        "--prepend-chat-template-text",
+        type=str,
+        default=None,
+        help="Text prepended to every prompt (replacing its BOS), e.g. a chat template. "
+        "Its positions are ignored when picking top activations.",
     )
 
     # Batching parameters
@@ -645,7 +460,26 @@ def main():
     )
 
     # Additional settings
-    parser.add_argument("--use-dfa", action="store_true", help="Use DFA calculations")
+    parser.add_argument(
+        "--use-dfa", action="store_true", help="Compute DFA (attn.hook_z only)"
+    )
+    parser.add_argument(
+        "--no-neuron-correlations",
+        action="store_false",
+        dest="compute_neuron_correlations",
+        help="Skip the correlated-neurons table (saves memory on wide hooks)",
+    )
+    parser.add_argument(
+        "--no-cache-activations",
+        action="store_false",
+        dest="cache_activations",
+        help="Don't cache model activations on disk between vector batches",
+    )
+    parser.add_argument(
+        "--include-original-vectors",
+        action="store_true",
+        help="Include each vector's values in the output",
+    )
     parser.add_argument(
         "--use-wandb", action="store_true", help="Use Weights & Biases for logging"
     )
@@ -677,11 +511,15 @@ def main():
         n_tokens_in_prompt=args.n_tokens_in_prompt,
         n_prompts_in_forward_pass=args.n_prompts_in_forward_pass,
         prepend_bos=args.prepend_bos,
+        prepend_chat_template_text=args.prepend_chat_template_text,
         n_vectors_at_a_time=args.n_vectors_at_a_time,
         quantile_vector_batch_size=args.quantile_vector_batch_size,
         start_batch=args.start_batch,
         end_batch=args.end_batch,
         use_dfa=args.use_dfa,
+        include_original_vectors_in_output=args.include_original_vectors,
+        compute_neuron_correlations=args.compute_neuron_correlations,
+        cache_activations=args.cache_activations,
         n_quantiles=args.n_quantiles,
         top_acts_group_size=args.top_acts_group_size,
         quantile_group_size=args.quantile_group_size,
@@ -698,12 +536,32 @@ def main():
         ignore_positions=args.ignore_positions,
     )
 
-    # Note: You'll need to pass a VectorSet instance here
     vector_set = VectorSet.load(args.vector_set_path)
+    if args.hook_point is not None:
+        vector_set = retarget_vector_set(vector_set, args.hook_point)
     runner = NeuronpediaVectorRunner(vector_set=vector_set, cfg=cfg)
     runner.run()
 
 
+def retarget_vector_set(vector_set: VectorSet, hook_point: str) -> VectorSet:
+    """A copy of ``vector_set`` reading from ``hook_point`` (layer taken from the hook name)."""
+    layer = hook_layer(hook_point)
+    c = vector_set.cfg
+    return VectorSet(
+        vectors=vector_set.vectors,
+        names=vector_set.names,
+        hook_point=hook_point,
+        hook_layer=layer if layer is not None else c.hook_layer,
+        hook_head_index=c.hook_head_index,
+        prepend_bos=c.prepend_bos,
+        device=c.device,
+        dtype=c.dtype,
+        dataset_path=c.dataset_path,
+        context_size=c.context_size,
+        model_name=c.model_name,
+        model_from_pretrained_kwargs=c.model_from_pretrained_kwargs,
+    )
+
+
 if __name__ == "__main__":
-    main()
     main()

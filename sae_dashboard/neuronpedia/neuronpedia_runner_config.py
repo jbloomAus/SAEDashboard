@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 DEFAULT_SPARSITY_THRESHOLD = -6
 
@@ -155,7 +155,11 @@ class NeuronpediaVectorRunnerConfig:
     n_prompts_total: int = 24576
     n_tokens_in_prompt: int = 128
     n_prompts_in_forward_pass: int = 32
-    prepend_bos: bool = True  # TODO: eventually include this in vector set export
+    # Whether prompts start with BOS. This runner setting decides, not VectorSet.prepend_bos:
+    # callers (e.g. Neuronpedia's generate-dashboards-as-vectors.py) build VectorSets with
+    # prepend_bos=False while relying on prompts having a BOS. With a chat-template prefix the
+    # BOS is replaced by the template.
+    prepend_bos: bool = True
     prepend_chat_template_text: Optional[str] = None
 
     # Batching parameters
@@ -172,6 +176,11 @@ class NeuronpediaVectorRunnerConfig:
     n_quantiles: int = 5
     top_acts_group_size: int = 30
     quantile_group_size: int = 5
+
+    # Correlations between each vector and every unit of the hook (see VectorVisConfig).
+    compute_neuron_correlations: bool = True
+    # Cache model activations on disk between vector batches (cached_activations/...).
+    cache_activations: bool = True
 
     # Device and dtype settings
     model_dtype: str = ""
@@ -192,3 +201,69 @@ class NeuronpediaVectorRunnerConfig:
     prefix_str: Optional[str] = None
     suffix_str: Optional[str] = None
     ignore_positions: Optional[List[int]] = None
+
+
+@dataclass
+class NeuronpediaNeuronRunnerConfig:
+    """Config for ``NeuronpediaNeuronRunner`` (MLP-neuron dashboards in the batch-*.json format)."""
+
+    outputs_dir: str
+    model_name: str = ""  # TransformerLens model name (unused if a model is passed in)
+    huggingface_dataset_path: str = ""
+
+    # Which neurons. hook_template is formatted with {layer}; layers=None means all layers.
+    hook_template: str = "blocks.{layer}.mlp.hook_post"
+    layers: Optional[List[int]] = None
+    neuron_start: int = 0
+    neuron_end: Optional[int] = None  # exclusive; None means d_in
+    # 1 = most positive examples, -1 = most negative (activations negated).
+    activation_sign: int = 1
+
+    # Token generation parameters
+    n_prompts_total: int = 24576
+    n_tokens_in_prompt: int = 128
+    n_prompts_in_forward_pass: int = 32
+    prepend_bos: bool = True
+    prepend_chat_template_text: Optional[str] = None
+    tokens_path: Optional[str] = (
+        None  # saved [n_prompts, n_tokens] tensor to use instead
+    )
+    shuffle_tokens: bool = True
+    prefix_str: Optional[str] = None
+    suffix_str: Optional[str] = None
+    ignore_positions: Optional[List[int]] = None
+
+    # Batching
+    n_neurons_at_a_time: int = 128
+    quantile_neuron_batch_size: int = 64
+    start_batch: int = 0
+    end_batch: Optional[int] = None
+
+    # Dashboard contents
+    n_quantiles: int = 5
+    top_acts_group_size: int = 30
+    quantile_group_size: int = 5
+    activation_thresholds: Optional[dict[int, float | int]] = None
+    # Correlated-neurons table: O(n_neurons_at_a_time * d_in) memory; turn off for huge layers.
+    compute_neuron_correlations: bool = True
+    # Cache hook activations on disk between neuron batches. Off by default: MLP activations
+    # are wide (n_prompts * n_tokens * d_mlp values per layer).
+    cache_activations: bool = False
+    # For hook_pre / hook_pre_linear, use the neuron's W_out row as its logit direction.
+    approximate_pre_output_directions: bool = True
+
+    # Device and dtype settings
+    model_dtype: str = "float32"
+    neuron_dtype: str = "float32"
+    model_device: Optional[str] = None
+    neuron_device: Optional[str] = None
+    model_n_devices: Optional[int] = None
+    activation_store_device: Optional[str] = None
+    model_from_pretrained_kwargs: Optional[Dict[str, Any]] = None
+
+    # Filled in by the runner
+    model_id: Optional[str] = None
+    layer: Optional[int] = None
+    np_set_name: Optional[str] = (
+        None  # sae_set written to batch files (default "neurons")
+    )
