@@ -8,7 +8,9 @@ Transformers without requiring TransformerLens.
 
 import re
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
+
+import torch.nn as nn
 
 # Mapping from TransformerLens model names to HuggingFace model names
 # Add new mappings here as needed
@@ -322,7 +324,7 @@ def transformer_lens_to_hf_hook(hook_name: str, model_type: str = "auto") -> Hoo
     )
 
 
-def get_submodule_by_path(model, path: str):
+def get_submodule_by_path(model: nn.Module, path: str) -> nn.Module:
     """
     Get a submodule from a model by its path string.
 
@@ -337,7 +339,7 @@ def get_submodule_by_path(model, path: str):
         AttributeError: If the path doesn't exist in the model
     """
     parts = path.split(".")
-    module = model
+    module: Any = model
     for part in parts:
         if part.isdigit():
             module = module[int(part)]
@@ -346,7 +348,7 @@ def get_submodule_by_path(model, path: str):
     return module
 
 
-def detect_model_architecture(model) -> str:
+def detect_model_architecture(model: nn.Module) -> str:
     """
     Detect the model architecture from a HuggingFace model.
 
@@ -376,7 +378,7 @@ def detect_model_architecture(model) -> str:
     return architecture_map.get(model_type, "auto")
 
 
-def get_layer_module_path(model, layer_index: int) -> str:
+def get_layer_module_path(model: nn.Module, layer_index: int) -> str:
     """
     Get the path to a transformer layer in a HuggingFace model.
 

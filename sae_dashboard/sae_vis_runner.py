@@ -2,7 +2,7 @@ import math
 import random
 import re
 from collections import defaultdict
-from typing import Iterable, List, Union
+from typing import Any, Iterable, List, Optional, Union, cast
 
 import einops
 import numpy as np
@@ -14,7 +14,7 @@ from sae_lens import SAE, HookedSAETransformer
 from sae_lens.config import DTYPE_MAP as DTYPES
 from torch import Tensor
 from tqdm.auto import tqdm
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
 from sae_dashboard.components import (
     ActsHistogramData,
@@ -45,16 +45,18 @@ class FeatureDataGeneratorFactory:
     @staticmethod
     def create(
         cfg: SaeVisConfig,
-        model: Union[HookedSAETransformer, AutoModelForCausalLM],
+        model: Union[HookedSAETransformer, PreTrainedModel],
         encoder: SAE,  # type: ignore
         tokens: Int[Tensor, "batch seq"],
-        tokenizer: AutoTokenizer = None,  # Required for HuggingFace models
+        tokenizer: Optional[
+            PreTrainedTokenizerBase
+        ] = None,  # Required for HuggingFace models
     ) -> FeatureDataGenerator:
         """Builds a FeatureDataGenerator using the provided config and model.
 
         Args:
             cfg: The SaeVisConfig configuration
-            model: Either a HookedSAETransformer (TransformerLens) or AutoModelForCausalLM (HuggingFace)
+            model: Either a HookedSAETransformer (TransformerLens) or PreTrainedModel (HuggingFace)
             encoder: The SAE encoder
             tokens: The input tokens
             tokenizer: Required when using HuggingFace models (cfg.use_huggingface=True)
@@ -116,9 +118,11 @@ class SaeVisRunner:
     def run(
         self,
         encoder: SAE,  # type: ignore
-        model: Union[HookedSAETransformer, AutoModelForCausalLM],
+        model: Union[HookedSAETransformer, PreTrainedModel],
         tokens: Int[Tensor, "batch seq"],
-        tokenizer: AutoTokenizer = None,  # Required for HuggingFace models
+        tokenizer: Optional[
+            PreTrainedTokenizerBase
+        ] = None,  # Required for HuggingFace models
     ) -> SaeVisData:
         # Apply random seed
         self.set_seeds()
@@ -160,9 +164,9 @@ class SaeVisRunner:
 
         # Get W_U (unembedding matrix) from the appropriate source
         if self.cfg.use_huggingface:
-            W_U = self._get_hf_unembed_matrix(model)
+            W_U = self._get_hf_unembed_matrix(cast(PreTrainedModel, model))
         else:
-            W_U = model.W_U
+            W_U = cast(HookedSAETransformer, model).W_U
 
         # The sequence view drops position 0. To show it, give the view one extra hidden column
         # in front. The model and the statistics use the real tokens only.
@@ -314,7 +318,12 @@ class SaeVisRunner:
                         feat, None
                     )
                     feature_data_dict[feat].decoder_weights_data = (
-                        get_decoder_weights_distribution(encoder, model, feat)[0]
+                        get_decoder_weights_distribution(
+                            # DFA is TransformerLens-only (create() rejects it for HF)
+                            encoder,
+                            cast(HookedSAETransformer, model),
+                            feat,
+                        )[0]
                     )
 
                 # Update the 2nd progress bar (fwd passes & getting sequence data dominates the runtime of these computations)
@@ -344,7 +353,8 @@ class SaeVisRunner:
             rprint(table)
 
         sae_vis_data.cfg = self.cfg
-        sae_vis_data.model = model
+        # SaeVisData.model is typed for TransformerLens; HF models are stored as-is.
+        sae_vis_data.model = model  # pyright: ignore[reportAttributeAccessIssue]
         sae_vis_data.encoder = encoder
 
         return sae_vis_data
@@ -356,10 +366,11 @@ class SaeVisRunner:
             np.random.seed(self.cfg.seed)
         return None
 
-    def _get_hf_unembed_matrix(self, model: AutoModelForCausalLM) -> Tensor:
+    def _get_hf_unembed_matrix(self, model: PreTrainedModel) -> Tensor:
         """Get the unembedding (lm_head) weight matrix from a HuggingFace model."""
         if hasattr(model, "lm_head"):
-            return model.lm_head.weight.data.T  # (d_model, vocab_size)
+            lm_head: Any = getattr(model, "lm_head")
+            return lm_head.weight.data.T  # (d_model, vocab_size)
         elif hasattr(model, "get_output_embeddings"):
             output_embeddings = model.get_output_embeddings()
             if output_embeddings is not None:

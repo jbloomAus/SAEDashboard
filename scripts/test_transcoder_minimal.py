@@ -1,7 +1,7 @@
 # \!/usr/bin/env python3
 """Minimal test script to verify transcoder loading works"""
 
-import os
+import shutil
 
 from sae_dashboard.neuronpedia.neuronpedia_runner import (
     NeuronpediaRunner,
@@ -15,7 +15,7 @@ SAE_PATH = "layer_15/width_16k/average_l0_8"
 HF_DATASET_PATH = "monology/pile-uncopyrighted"
 
 # Clean up previous outputs
-os.system(f"rm -rf {NP_OUTPUT_FOLDER}")
+shutil.rmtree(NP_OUTPUT_FOLDER, ignore_errors=True)
 
 # Create config
 cfg = NeuronpediaRunnerConfig(

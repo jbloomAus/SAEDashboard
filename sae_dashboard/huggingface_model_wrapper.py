@@ -8,13 +8,18 @@ without requiring TransformerLens.
 
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 from jaxtyping import Float, Int
 from torch import Tensor
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+)
 
 from sae_dashboard.hook_utils import (
     HookInfo,
@@ -56,7 +61,7 @@ class HuggingFaceModelWrapper(nn.Module):
     HuggingFace models and PyTorch hooks instead of TransformerLens.
 
     Args:
-        model: A HuggingFace AutoModelForCausalLM instance
+        model: A HuggingFace causal LM (PreTrainedModel) instance
         tokenizer: The tokenizer for the model
         activation_config: Configuration specifying which activations to capture
         dtype: The data type to use for activations
@@ -64,8 +69,8 @@ class HuggingFaceModelWrapper(nn.Module):
 
     def __init__(
         self,
-        model: AutoModelForCausalLM,
-        tokenizer: AutoTokenizer,
+        model: PreTrainedModel,
+        tokenizer: PreTrainedTokenizerBase,
         activation_config: HFActivationConfig,
         dtype: torch.dtype = torch.float32,
     ):
@@ -104,7 +109,7 @@ class HuggingFaceModelWrapper(nn.Module):
             # Default to common pattern
             return "model.layers.{}"
 
-    def _get_layer_module(self, layer_index: int):
+    def _get_layer_module(self, layer_index: int) -> nn.Module:
         """Get the transformer layer module at the given index."""
         path = self._layer_path_template.format(layer_index)
         return get_submodule_by_path(self.model, path)
@@ -112,16 +117,17 @@ class HuggingFaceModelWrapper(nn.Module):
     def _get_unembed_matrix(self) -> Tensor:
         """Get the unembedding (lm_head) weight matrix."""
         # Try direct lm_head access
-        if hasattr(self.model, "lm_head"):
-            return self.model.lm_head.weight.data.T  # (d_model, vocab_size)
+        model: Any = self.model
+        if hasattr(model, "lm_head"):
+            return model.lm_head.weight.data.T  # (d_model, vocab_size)
         # Try language_model.lm_head for multimodal models (e.g., Gemma 3)
-        elif hasattr(self.model, "language_model") and hasattr(
-            self.model.language_model, "lm_head"
+        elif hasattr(model, "language_model") and hasattr(
+            model.language_model, "lm_head"
         ):
-            return self.model.language_model.lm_head.weight.data.T
+            return model.language_model.lm_head.weight.data.T
         # Try get_output_embeddings
-        elif hasattr(self.model, "get_output_embeddings"):
-            output_embeddings = self.model.get_output_embeddings()
+        elif hasattr(model, "get_output_embeddings"):
+            output_embeddings = model.get_output_embeddings()
             if output_embeddings is not None:
                 return output_embeddings.weight.data.T
         raise ValueError("Could not find unembedding matrix in model")
@@ -214,7 +220,7 @@ class HuggingFaceModelWrapper(nn.Module):
         # Get the module to hook
         module = self._get_module_for_hook(hook_info)
 
-        def hook_fn(module, input, output):
+        def hook_fn(module: nn.Module, input: Any, output: Any) -> None:
             if hook_info.capture_output:
                 # Capture output
                 if isinstance(output, tuple) and hook_info.output_index is not None:
@@ -239,12 +245,12 @@ class HuggingFaceModelWrapper(nn.Module):
         # Get the module after which we want to stop
         layer_module = self._get_layer_module(self.hook_layer)
 
-        def stop_hook(module, input, output):
+        def stop_hook(module: nn.Module, input: Any, output: Any) -> None:
             raise StopForward()
 
         return layer_module.register_forward_hook(stop_hook)
 
-    def _get_module_for_hook(self, hook_info: HookInfo):
+    def _get_module_for_hook(self, hook_info: HookInfo) -> nn.Module:
         """Get the module to register a hook on based on hook info."""
         hook_type = hook_info.hook_type
 
@@ -254,7 +260,7 @@ class HuggingFaceModelWrapper(nn.Module):
 
         elif hook_type == "hook_mlp_out":
             # Hook the MLP sublayer
-            layer = self._get_layer_module(hook_info.layer_index)
+            layer: Any = self._get_layer_module(hook_info.layer_index)
             if hasattr(layer, "mlp"):
                 return layer.mlp
             elif hasattr(layer, "feed_forward"):
@@ -266,7 +272,7 @@ class HuggingFaceModelWrapper(nn.Module):
 
         elif hook_type == "hook_attn_out":
             # Hook the attention sublayer
-            layer = self._get_layer_module(hook_info.layer_index)
+            layer: Any = self._get_layer_module(hook_info.layer_index)
             if hasattr(layer, "self_attn"):
                 return layer.self_attn
             elif hasattr(layer, "attention"):
@@ -324,8 +330,8 @@ def load_huggingface_model(
     model_name: str,
     device: str = "cuda",
     dtype: str = "float32",
-    **kwargs,
-) -> Tuple[AutoModelForCausalLM, AutoTokenizer]:
+    **kwargs: Any,
+) -> Tuple[PreTrainedModel, PreTrainedTokenizerBase]:
     """
     Load a HuggingFace model and tokenizer.
 
@@ -349,7 +355,7 @@ def load_huggingface_model(
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
     # Load model
-    model = AutoModelForCausalLM.from_pretrained(
+    model: PreTrainedModel = AutoModelForCausalLM.from_pretrained(
         model_name,
         torch_dtype=torch_dtype,
         device_map=device if device != "cpu" else None,
@@ -357,7 +363,9 @@ def load_huggingface_model(
     )
 
     if device == "cpu":
-        model = model.to(device)
+        # PreTrainedModel.to is wrapped with functools.wraps(nn.Module.to), which
+        # pyright reads as an unbound function.
+        model = model.to(device)  # pyright: ignore[reportArgumentType]
 
     model.eval()
 
@@ -365,19 +373,19 @@ def load_huggingface_model(
 
 
 def create_huggingface_wrapper(
-    model_name_or_model,
+    model_name_or_model: str | PreTrainedModel,
     hook_point: str,
     auxiliary_hook_points: Optional[List[str]] = None,
     device: str = "cuda",
     dtype: str = "float32",
-    tokenizer: Optional[AutoTokenizer] = None,
-    **kwargs,
+    tokenizer: Optional[PreTrainedTokenizerBase] = None,
+    **kwargs: Any,
 ) -> HuggingFaceModelWrapper:
     """
     Create a HuggingFaceModelWrapper from a model name or existing model.
 
     Args:
-        model_name_or_model: Either a model name string or an AutoModelForCausalLM instance
+        model_name_or_model: Either a model name string or a PreTrainedModel instance
         hook_point: The primary TransformerLens-style hook point
         auxiliary_hook_points: Additional hook points to capture
         device: Device to use (if loading from name)

@@ -5,7 +5,7 @@ import json
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple, Union, cast
 
 import numpy as np
 import torch
@@ -14,7 +14,12 @@ import wandb.sdk
 from matplotlib import colors
 from sae_lens import SAE, ActivationsStore, HookedSAETransformer
 from tqdm import tqdm
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+)
 
 from sae_dashboard.components_config import (
     ActsHistogramConfig,
@@ -103,6 +108,9 @@ def get_sae_loader(loader_name: str):
 
 
 class NeuronpediaRunner:
+    model: Union[HookedSAETransformer, PreTrainedModel]
+    tokenizer: Optional[PreTrainedTokenizerBase]
+
     def __init__(
         self,
         cfg: NeuronpediaRunnerConfig,
@@ -522,16 +530,18 @@ class NeuronpediaRunner:
                 model_path = self.cfg.hf_model_path
             else:
                 # Convert TransformerLens model name to HuggingFace model name
+                assert self.model_id is not None
                 model_path = convert_model_name_tl_to_hf(self.model_id)
                 if model_path != self.model_id:
                     print(f"Converted model name: {self.model_id} -> {model_path}")
 
             # Load tokenizer
-            self.tokenizer = AutoTokenizer.from_pretrained(model_path)
-            if self.tokenizer.pad_token is None:
-                self.tokenizer.pad_token = self.tokenizer.eos_token
-            if self.tokenizer.pad_token_id is None:
-                self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
+            tokenizer = AutoTokenizer.from_pretrained(model_path)
+            if tokenizer.pad_token is None:
+                tokenizer.pad_token = tokenizer.eos_token
+            if tokenizer.pad_token_id is None:
+                tokenizer.pad_token_id = tokenizer.eos_token_id
+            self.tokenizer = tokenizer
 
             # Determine dtype
             dtype_map = {
@@ -542,7 +552,7 @@ class NeuronpediaRunner:
             torch_dtype = dtype_map.get(self.cfg.model_dtype, torch.float32)
 
             # Load model
-            self.model = AutoModelForCausalLM.from_pretrained(
+            hf_model: PreTrainedModel = AutoModelForCausalLM.from_pretrained(
                 model_path,
                 torch_dtype=torch_dtype,
                 device_map=(
@@ -552,9 +562,12 @@ class NeuronpediaRunner:
             )
 
             if self.cfg.model_device == "cpu":
-                self.model = self.model.to("cpu")
+                # PreTrainedModel.to is wrapped with functools.wraps(nn.Module.to),
+                # which pyright reads as an unbound function.
+                hf_model = hf_model.to("cpu")  # pyright: ignore[reportArgumentType]
 
-            self.model.eval()
+            hf_model.eval()
+            self.model = hf_model
 
             # Add to_tokens method to HuggingFace model for compatibility with sae_lens
             self._add_to_tokens_method()
@@ -563,10 +576,10 @@ class NeuronpediaRunner:
         else:
             # Use TransformerLens (original behavior)
             # If custom HF model path is provided, load it first
-            hf_model = None
+            custom_hf_model: Optional[PreTrainedModel] = None
             if self.cfg.hf_model_path:
                 print(f"Loading custom HF model from: {self.cfg.hf_model_path}")
-                hf_model = AutoModelForCausalLM.from_pretrained(
+                custom_hf_model = AutoModelForCausalLM.from_pretrained(
                     self.cfg.hf_model_path,
                 )
 
@@ -582,7 +595,7 @@ class NeuronpediaRunner:
                 model_name=self.model_id,  # type: ignore
                 device=self.cfg.model_device,
                 n_devices=self.cfg.model_n_devices or 1,
-                hf_model=hf_model,  # Pass the custom model if provided
+                hf_model=custom_hf_model,  # Pass the custom model if provided
                 **self.sae_from_pretrained_kwargs,
                 dtype=torch_dtype,
             )
@@ -614,15 +627,16 @@ class NeuronpediaRunner:
         This adds an equivalent method to HuggingFace models.
         """
         tokenizer = self.tokenizer
+        assert tokenizer is not None
         model = self.model
 
         def to_tokens(
-            text,
-            prepend_bos=True,
-            padding_side="right",
-            move_to_device=True,
-            truncate=True,
-        ):
+            text: Union[str, List[str]],
+            prepend_bos: bool = True,
+            padding_side: str = "right",
+            move_to_device: bool = True,
+            truncate: bool = True,
+        ) -> torch.Tensor:
             """
             Convert text to tokens, mimicking TransformerLens behavior.
 
@@ -657,7 +671,7 @@ class NeuronpediaRunner:
             # Restore padding side
             tokenizer.padding_side = original_padding_side
 
-            tokens = encoded["input_ids"]
+            tokens = cast(torch.Tensor, encoded["input_ids"])
 
             # Manually prepend BOS token if requested (matching TransformerLens behavior)
             if prepend_bos:
@@ -671,7 +685,7 @@ class NeuronpediaRunner:
                     # Create BOS column and prepend
                     bos_column = torch.full(
                         (tokens.shape[0], 1),
-                        bos_token_id,
+                        cast(int, bos_token_id),
                         dtype=tokens.dtype,
                         device=tokens.device,
                     )
@@ -686,12 +700,16 @@ class NeuronpediaRunner:
         # Monkey-patch the method onto the model
         import types
 
-        self.model.to_tokens = types.MethodType(
-            lambda self, *args, **kwargs: to_tokens(*args, **kwargs), self.model
+        setattr(
+            self.model,
+            "to_tokens",
+            types.MethodType(
+                lambda self, *args, **kwargs: to_tokens(*args, **kwargs), self.model
+            ),
         )
 
         # Also add tokenizer reference to model for compatibility
-        self.model.tokenizer = tokenizer
+        setattr(self.model, "tokenizer", tokenizer)
 
     def _get_layer_container(self):
         """Return the ``nn.ModuleList`` holding transformer decoder blocks.
@@ -828,7 +846,7 @@ class NeuronpediaRunner:
         # ``layers[i]`` in the ``ModuleList`` already updates the underlying
         # ``_modules`` storage, so no equivalent step is needed.
         if not self.cfg.use_huggingface and hasattr(self.model, "setup"):
-            self.model.setup()
+            cast(HookedSAETransformer, self.model).setup()
 
         gc.collect()
         if torch.cuda.is_available():
@@ -844,7 +862,8 @@ class NeuronpediaRunner:
         # set the context size to the number of tokens in the prompt
         self.sae.cfg.metadata.context_size = self.cfg.n_tokens_in_prompt  # type: ignore
         self.activations_store = ActivationsStore.from_sae(
-            model=self.model,
+            # HF models get a monkey-patched to_tokens() for this (see _add_to_tokens_method)
+            model=self.model,  # pyright: ignore[reportArgumentType]
             sae=self.sae,  # type: ignore
             dataset=self.cfg.huggingface_dataset_path,
             streaming=True,
@@ -1048,7 +1067,7 @@ class NeuronpediaRunner:
         if self.cfg.use_huggingface:
             vocab_size = getattr(self.model.config, "vocab_size", len(vocab_dict))
         else:
-            vocab_size = self.model.cfg.d_vocab
+            vocab_size = cast(HookedSAETransformer, self.model).cfg.d_vocab
 
         # pad with blank tokens to the actual vocab size
         for i in range(len(vocab_dict), vocab_size):

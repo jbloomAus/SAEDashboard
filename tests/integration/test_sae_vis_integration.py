@@ -27,7 +27,10 @@ def setup_test_environment() -> (  # type: ignore
         # Create a small token dataset
         activations_store = ActivationsStore.from_sae(
             model=model,
-            sae=sae,
+            sae=sae,  # type: ignore
+            # sae-lens 6 requires the dataset; older versions read it from the
+            # SAE config, which names openwebtext for this SAE.
+            dataset="Skylion007/openwebtext",
             streaming=True,
             store_batch_size_prompts=16,
             n_batches_in_buffer=8,
@@ -51,7 +54,7 @@ def test_sae_vis_runner_integration(
     # Configure SaeVisConfig for testing
     test_feature_idx = list(range(64))  # Test with 16 features
     feature_vis_config = SaeVisConfig(
-        hook_point=sae.cfg.hook_name,
+        hook_point=sae.cfg.metadata.hook_name,  # moved under metadata in sae-lens 6
         features=test_feature_idx,
         minibatch_size_features=32,
         minibatch_size_tokens=256,

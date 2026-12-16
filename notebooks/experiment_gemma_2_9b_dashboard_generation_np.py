@@ -1,7 +1,7 @@
 # I'm running this in an A100 with 90GB of GPU Ram.
 # I'm using TransformerLens 2.2 which I manually installed from source.
 # I'm a few edits to fix bfloat16 errors (but I've since made PR's so latest SAE Lens / SAE dashboard should be fine here).
-import os
+import shutil
 
 from sae_dashboard.neuronpedia.neuronpedia_runner import (
     NeuronpediaRunner,
@@ -27,7 +27,7 @@ SAE_PATH = "artifacts/sae_gemma-2-9b_blocks.24.hook_resid_post_114688:v7"
 print(SAE_PATH)
 
 # delete output files if present
-os.system(f"rm -rf {NP_OUTPUT_FOLDER}")
+shutil.rmtree(NP_OUTPUT_FOLDER, ignore_errors=True)
 cfg = NeuronpediaRunnerConfig(
     sae_set=SAE_SET,
     sae_path=SAE_PATH,
