@@ -6,15 +6,14 @@ from typing import Any, Iterable, Optional
 from dataclasses_json import dataclass_json
 from rich import print as rprint
 from rich.table import Table
-from transformer_lens import HookedTransformer
 
+from sae_dashboard.dashboard_encoder import DashboardEncoder
 from sae_dashboard.feature_data import FeatureData
 from sae_dashboard.layout import SaeVisLayoutConfig
-from sae_dashboard.neuronpedia.vector_set import VectorSet
 from sae_dashboard.utils_fns import FeatureStatistics
 
 VECTOR_CONFIG_DICT = dict(
-    hook_point="The hook point to use for the VectorSet",
+    hook_point="The hook point the VectorSet / NeuronSet reads activations from",
     features="The set of features which we'll be gathering data for. If an integer, we only get data for 1 feature",
     batch_size="The number of sequences we'll gather data for. If supplied then it can't be larger than `tokens[0]`, \
 if not then we use all of `tokens`",
@@ -54,6 +53,10 @@ class VectorVisConfig:
 
     # Additional computations
     use_dfa: bool = False
+    # Correlations between each feature and every unit of the hook (the "correlated neurons"
+    # table). Costs O(n_features * d_in) memory and a [d_in, batch*seq] float copy per
+    # minibatch, so turn it off for very wide hooks (e.g. MoE MLPs).
+    compute_neuron_correlations: bool = True
 
     # Misc
     seed: int | None = 0
@@ -144,8 +147,8 @@ class VectorVisData:
     vector_data_dict: dict[int, FeatureData] = field(default_factory=dict)
     vector_stats: FeatureStatistics = field(default_factory=FeatureStatistics)
 
-    model: HookedTransformer | None = None
-    encoder: VectorSet | None = None
+    model: Any = None
+    encoder: DashboardEncoder | None = None
 
     def update(self, other: "VectorVisData") -> None:
         """
@@ -180,8 +183,8 @@ class VectorVisData:
         cls,
         filename: str | Path,
         cfg: VectorVisConfig,
-        model: HookedTransformer,
-        encoder: VectorSet,
+        model: Any,
+        encoder: DashboardEncoder,
     ) -> "VectorVisData":
         """
         Loads an VectorVisData instance from JSON file. The config, model & encoder arguments must be user-supplied.

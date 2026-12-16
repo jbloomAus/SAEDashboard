@@ -1,5 +1,15 @@
+"""
+Activation gathering for vector and neuron dashboards.
+
+``VectorDataGenerator`` runs the model over the token minibatches, reads the activations at the
+encoder's hook, and asks the encoder (``VectorSet`` or ``NeuronSet``, see
+``sae_dashboard.dashboard_encoder``) for the selected features' activations. It never indexes
+encoder weights directly, so any encoder that implements ``encode_subset`` /
+``output_directions`` / ``input_directions`` works.
+"""
+
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict
 
 import einops
 import numpy as np
@@ -9,11 +19,10 @@ from sae_lens.config import DTYPE_MAP as DTYPES
 from torch import Tensor
 from tqdm.auto import tqdm
 
-from sae_dashboard.neuronpedia.vector_set import VectorSet
-from sae_dashboard.transformer_lens_wrapper import TransformerLensWrapper
+from sae_dashboard.dashboard_encoder import ActivationModel, DashboardEncoder
+from sae_dashboard.dfa_calculator import DFACalculator
+from sae_dashboard.hook_directions import hook_kind
 from sae_dashboard.utils_fns import RollingCorrCoef
-
-# from sae_dashboard.dfa_calculator import DFACalculator
 from sae_dashboard.vector_vis_data import VectorVisConfig
 
 Arr = np.ndarray
@@ -24,23 +33,33 @@ class VectorDataGenerator:
         self,
         cfg: VectorVisConfig,
         tokens: Int[Tensor, "batch seq"],
-        model: TransformerLensWrapper,
-        encoder: VectorSet,
+        model: ActivationModel,
+        encoder: DashboardEncoder,
     ):
         self.cfg = cfg
         self.model = model
         self.encoder = encoder
         self.token_minibatches = self.batch_tokens(tokens)
-        self.dfa_calculator = None  # TODO: implement DFA for vectors
-        #   (
-        #     DFACalculator(model.model, encoder) if cfg.use_dfa else None
-        # )
+        self._checked_width = False
+        self.dfa_calculator = self._make_dfa_calculator() if cfg.use_dfa else None
 
-        if cfg.use_dfa:
-            if "hook_z" not in encoder.cfg.hook_name:
-                raise ValueError(
-                    f"DFAs are only supported for hook_z, but got {encoder.cfg.hook_name}"
-                )
+    def _make_dfa_calculator(self) -> DFACalculator:
+        hook_name = self.encoder.hook_name
+        if hook_kind(hook_name) != "attn_z":
+            raise ValueError(
+                f"DFA is only supported for attn.hook_z hooks, but got {hook_name!r}"
+            )
+        if not hasattr(self.encoder, "W_enc"):
+            raise ValueError(
+                f"DFA needs encoder directions (W_enc); {type(self.encoder).__name__} has none"
+            )
+        tl_model = getattr(self.model, "model", None)
+        tl_cfg = getattr(tl_model, "cfg", None)
+        if tl_cfg is None or not hasattr(tl_cfg, "d_head"):
+            raise NotImplementedError(
+                "DFA is only supported for TransformerLens models (TransformerLensWrapper)"
+            )
+        return DFACalculator(tl_model, self.encoder)  # type: ignore[arg-type]
 
     @torch.inference_mode()
     def batch_tokens(
@@ -56,40 +75,59 @@ class VectorDataGenerator:
 
         return token_minibatches
 
+    def _check_width(self, primary_acts: Tensor) -> None:
+        if self._checked_width:
+            return
+        width = primary_acts.shape[-1]
+        if width != self.encoder.d_in:
+            raise ValueError(
+                f"Width mismatch at hook {self.encoder.hook_name!r}: the model's activations "
+                f"have width {width}, but the {type(self.encoder).__name__} has d_in="
+                f"{self.encoder.d_in}. Vectors must match the hook's width (d_model for "
+                "hook_resid_*/hook_mlp_out/hook_attn_out, d_mlp for mlp.hook_pre/hook_post, "
+                "n_heads*d_head for attn.hook_z)."
+            )
+        self._checked_width = True
+
     @torch.inference_mode()
     def get_feature_data(  # type: ignore
         self,
         feature_indices: list[int],
         progress: list[tqdm] | None = None,  # type: ignore
     ):  # type: ignore
-        # Create lists to store the vector activations
+        """
+        Returns:
+            all_feat_acts: [batch, seq, n_features]
+            an empty tensor (residual post values are no longer used)
+            feature_resid_dir: [n_features, d_model] residual write directions, or None
+            feature_in_dir: [n_features, d_in] read directions in the hook basis, or None
+            corrcoef_neurons: RollingCorrCoef vs the hook's units, or None if disabled
+            corrcoef_encoder: RollingCorrCoef between the selected features
+            all_dfa_results: {feature_idx: {prompt_idx: dfa dict}} (empty unless use_dfa)
+        """
         all_feat_acts = []
-        all_dfa_results = {feature_idx: {} for feature_idx in feature_indices}
-        # total_prompts = 0
+        all_dfa_results: Dict[int, Dict[int, Any]] = {
+            feature_idx: {} for feature_idx in feature_indices
+        }
+        total_prompts = 0
 
         # Create objects to store the data for computing rolling stats
-        corrcoef_neurons = RollingCorrCoef()
+        corrcoef_neurons = (
+            RollingCorrCoef() if self.cfg.compute_neuron_correlations else None
+        )
         corrcoef_encoder = RollingCorrCoef(indices=feature_indices, with_self=True)
 
-        # Get the selected vectors
-        print(f"feature_indices: {feature_indices}")
-        feature_vectors = self.encoder.vectors[feature_indices]  # [n_vectors, d_model]
-
-        # if feature_vectors.dim() > 2:
-        #     # Remove any extra dimensions to get shape [n_vectors, d_model]
-        #     feature_vectors = feature_vectors.squeeze()
-
-        # Process each minibatch
         for i, minibatch in enumerate(self.token_minibatches):
             minibatch = minibatch.to(self.cfg.device)
             model_activation_dict = self.get_model_acts(i, minibatch)
             primary_acts = model_activation_dict[
                 self.model.activation_config.primary_hook_point
-            ].to(self.encoder.cfg.device)
+            ].to(self.encoder.device)
+            self._check_width(primary_acts)
 
-            # Simple dot product between activations and selected vectors
-            feature_acts = torch.einsum("...d,nd->...n", primary_acts, feature_vectors)
-            feature_acts = feature_acts.to(DTYPES[self.cfg.dtype])
+            feature_acts = self.encoder.encode_subset(primary_acts, feature_indices).to(
+                DTYPES[self.cfg.dtype]
+            )
 
             self.update_rolling_coefficients(
                 model_acts=primary_acts,
@@ -100,37 +138,44 @@ class VectorDataGenerator:
 
             all_feat_acts.append(feature_acts)
 
-            # Calculate DFA if enabled
-            # if self.cfg.use_dfa and self.dfa_calculator:
-            #     max_value_indices = torch.argmax(feature_acts, dim=1)
-            #     batch_dfa_results = self.dfa_calculator.calculate(
-            #         model_activation_dict,
-            #         self.model.hook_layer,
-            #         feature_indices,
-            #         max_value_indices,
-            #     )
-            #     for feature_idx, feature_data in batch_dfa_results.items():
-            #         for prompt_idx in range(feature_data.shape[0]):
-            #             global_prompt_idx = total_prompts + prompt_idx
-            #             all_dfa_results[feature_idx][global_prompt_idx] = {
-            #                 "dfaValues": feature_data[prompt_idx]["dfa_values"].tolist(),
-            #                 "dfaTargetIndex": int(feature_data[prompt_idx]["dfa_target_index"]),
-            #                 "dfaMaxValue": float(feature_data[prompt_idx]["dfa_max_value"]),
-            #             }
+            if self.dfa_calculator is not None:
+                max_value_indices = torch.argmax(feature_acts, dim=1)
+                batch_dfa_results = self.dfa_calculator.calculate(
+                    model_activation_dict,
+                    self.model.hook_layer,  # type: ignore[attr-defined]
+                    feature_indices,
+                    max_value_indices,
+                )
+                for feature_idx, feature_data in batch_dfa_results.items():
+                    for prompt_idx in range(feature_data.shape[0]):
+                        all_dfa_results[feature_idx][total_prompts + prompt_idx] = {
+                            "dfaValues": feature_data[prompt_idx][
+                                "dfa_values"
+                            ].tolist(),
+                            "dfaTargetIndex": int(
+                                feature_data[prompt_idx]["dfa_target_index"]
+                            ),
+                            "dfaMaxValue": float(
+                                feature_data[prompt_idx]["dfa_max_value"]
+                            ),
+                        }
+                total_prompts += len(minibatch)
 
-            #     total_prompts += len(minibatch)
+            del model_activation_dict, primary_acts
 
-            # Update progress if provided
             if progress is not None:
                 progress[0].update(1)
 
         all_feat_acts = torch.cat(all_feat_acts, dim=0)
 
+        feature_resid_dir = self.encoder.output_directions(feature_indices, self.model)
+        feature_in_dir = self.encoder.input_directions(feature_indices)
+
         return (
             all_feat_acts,
             torch.tensor([]),  # No residual post-activation values for vectors
-            feature_vectors,  # The vectors themselves serve as the "residual direction"
-            feature_vectors,  # The vectors themselves serve as the "output direction"
+            feature_resid_dir,
+            feature_in_dir,
             corrcoef_neurons,
             corrcoef_encoder,
             all_dfa_results,
@@ -144,8 +189,8 @@ class VectorDataGenerator:
         use_cache: bool = True,
     ) -> Dict[str, torch.Tensor]:
         """
-        A function that gets the model activations for a given minibatch of tokens.
-        Uses np.memmap for efficient caching.
+        Gets the model activations for a minibatch of tokens, optionally caching them on disk
+        in ``cfg.cache_dir``.
         """
         if self.cfg.cache_dir is not None:
             cache_path = self.cfg.cache_dir / f"model_activations_{minibatch_index}.pt"
@@ -172,25 +217,18 @@ class VectorDataGenerator:
         corrcoef_encoder: RollingCorrCoef | None,
     ) -> None:
         """
-
         Args:
-            model_acts: Float[Tensor, "batch seq d_in"]
-                The activations of the model, which the SAE was trained on.
-            feature_idx: list[int]
-                The features we're computing the activations for. This will be used to index the encoder's weights.
-            corrcoef_neurons: Optional[RollingCorrCoef]
-                The object storing the minimal data necessary to compute corrcoef between feature activations & neurons.
-            corrcoef_encoder: Optional[RollingCorrCoef]
-                The object storing the minimal data necessary to compute corrcoef between pairwise feature activations.
+            model_acts: The activations at the hook.
+            feature_acts: The selected features' activations.
+            corrcoef_neurons: Running corrcoef between feature activations & the hook's units.
+            corrcoef_encoder: Running corrcoef between pairs of selected features.
         """
-        # Update the CorrCoef object between feature activation & neurons
         if corrcoef_neurons is not None:
             corrcoef_neurons.update(
                 einops.rearrange(feature_acts, "batch seq feats -> feats (batch seq)"),
                 einops.rearrange(model_acts, "batch seq d_in -> d_in (batch seq)"),
             )
 
-        # Update the CorrCoef object between pairwise feature activations
         if corrcoef_encoder is not None:
             corrcoef_encoder.update(
                 einops.rearrange(feature_acts, "batch seq feats -> feats (batch seq)"),
@@ -203,6 +241,4 @@ def save_tensor_dict_torch(tensor_dict: Dict[str, torch.Tensor], filename: Path)
 
 
 def load_tensor_dict_torch(filename: Path, device: str) -> Dict[str, torch.Tensor]:
-    return torch.load(
-        filename, map_location=torch.device(device)
-    )  # Directly load to GPU
+    return torch.load(filename, map_location=torch.device(device))

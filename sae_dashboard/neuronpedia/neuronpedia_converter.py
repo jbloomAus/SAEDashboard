@@ -13,6 +13,7 @@ from sae_dashboard.neuronpedia.neuronpedia_dashboard import (
     NeuronpediaDashboardFeature,
 )
 from sae_dashboard.neuronpedia.neuronpedia_runner_config import (
+    NeuronpediaNeuronRunnerConfig,
     NeuronpediaRunnerConfig,
     NeuronpediaVectorRunnerConfig,
 )
@@ -21,6 +22,11 @@ from sae_dashboard.vector_vis_data import VectorVisData
 
 # Type alias for model types
 ModelType = Union[HookedTransformer, PreTrainedModel]
+RunnerConfigType = Union[
+    NeuronpediaRunnerConfig,
+    NeuronpediaVectorRunnerConfig,
+    NeuronpediaNeuronRunnerConfig,
+]
 
 
 class NpEncoder(json.JSONEncoder):
@@ -112,7 +118,7 @@ class NeuronpediaConverter:
     def convert_to_np_json(
         model: ModelType,
         vis_data: Union[SaeVisData, VectorVisData],
-        np_cfg: Union[NeuronpediaRunnerConfig, NeuronpediaVectorRunnerConfig],
+        np_cfg: RunnerConfigType,
         vocab_dict: Dict[int, str],
         original_vectors: Optional[torch.Tensor] = None,
     ) -> str:
@@ -146,7 +152,7 @@ class NeuronpediaConverter:
     def _process_features(
         model: Optional[ModelType],
         data_dict: Dict[int, FeatureData],  # Update to use data_dict directly
-        np_cfg: Union[NeuronpediaRunnerConfig, NeuronpediaVectorRunnerConfig],
+        np_cfg: RunnerConfigType,
         vocab_dict: Dict[int, str],
         original_vectors: Optional[torch.Tensor] = None,
         vocab_max_index: Optional[int] = None,
@@ -414,7 +420,7 @@ class NeuronpediaConverter:
 
     @staticmethod
     def _create_batch_data(
-        np_cfg: Union[NeuronpediaRunnerConfig, NeuronpediaVectorRunnerConfig],
+        np_cfg: RunnerConfigType,
         features_outputs: List[NeuronpediaDashboardFeature],
     ) -> NeuronpediaDashboardBatch:
         """Create a NeuronpediaDashboardBatch object from processed features."""
@@ -430,6 +436,11 @@ class NeuronpediaConverter:
             )
             if np_cfg.np_sae_id_suffix is not None:
                 batch_data.sae_id_suffix = np_cfg.np_sae_id_suffix
+        elif isinstance(np_cfg, NeuronpediaNeuronRunnerConfig):
+            if np_cfg.model_id is not None and np_cfg.layer is not None:
+                batch_data.model_id = np_cfg.model_id
+                batch_data.layer = np_cfg.layer
+            batch_data.sae_set = np_cfg.np_set_name or "neurons"
         else:
             # Handle Vector case
             if np_cfg.model_id is not None and np_cfg.layer is not None:
