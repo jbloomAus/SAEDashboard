@@ -14,7 +14,7 @@ pass keeps the model's own weights.
 """
 
 import warnings
-from typing import Any, NamedTuple, Optional
+from typing import Any, NamedTuple, Optional, cast
 
 import torch
 from torch import Tensor, nn
@@ -104,6 +104,16 @@ def probe_final_norm(norm: nn.Module, d_model: int) -> Optional[FinalNormProbe]:
     return FinalNormProbe(gain, centers)
 
 
+def _model_fold(model: Any) -> Optional[FinalNormProbe]:
+    """The fold a model wrapper reports for itself, when it has one.
+
+    ``InterpEngineWrapper.final_norm_fold`` asks interp-engine, whose vLLM backend keeps the final
+    norm in a worker process that no module search here can see.
+    """
+    fold = getattr(model, "final_norm_fold", None)
+    return cast(Optional[FinalNormProbe], fold()) if callable(fold) else None
+
+
 def get_logit_unembed(model: Any, W_U: Optional[Tensor] = None) -> Tensor:
     """
     The unembedding to multiply residual directions by for logit tables, ``(d_model, d_vocab)``,
@@ -124,8 +134,10 @@ def get_logit_unembed(model: Any, W_U: Optional[Tensor] = None) -> Tensor:
             raise ValueError(f"{type(model).__name__} does not expose W_U")
     d_model = W_U.shape[0]
 
-    norm = find_final_norm(model)
-    probe = probe_final_norm(norm, d_model) if norm is not None else None
+    probe = _model_fold(model)
+    if probe is None:
+        norm = find_final_norm(model)
+        probe = probe_final_norm(norm, d_model) if norm is not None else None
 
     W_U_eff = W_U.float()
     if probe is not None:

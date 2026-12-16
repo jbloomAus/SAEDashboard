@@ -108,3 +108,20 @@ def test_get_logit_unembed_without_final_norm_only_centers():
     with pytest.warns(UserWarning, match="final norm"):
         out = get_logit_unembed(object(), W_U)
     torch.testing.assert_close(out, W_U - W_U.mean(-1, keepdim=True))
+
+
+def test_a_model_that_reports_its_fold_is_not_probed():
+    """A wrapper whose norm is out of reach (interp-engine on vLLM) reports the fold itself."""
+    from sae_dashboard.unembed import FinalNormProbe, get_logit_unembed
+
+    torch.manual_seed(0)
+    W_U = torch.randn(6, 10)
+    gain = torch.rand(6) + 0.5
+
+    class Reports:
+        def final_norm_fold(self) -> FinalNormProbe:
+            return FinalNormProbe(gain, False)
+
+    got = get_logit_unembed(Reports(), W_U)
+    want = gain[:, None] * W_U
+    torch.testing.assert_close(got, want - want.mean(dim=-1, keepdim=True))

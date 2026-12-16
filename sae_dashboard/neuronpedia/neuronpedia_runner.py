@@ -7,7 +7,8 @@ import os
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, Union, cast
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union, cast
 
 import numpy as np
 import torch
@@ -35,6 +36,12 @@ from sae_dashboard.components_config import (
 # from sae_dashboard.data_writing_fns import save_feature_centric_vis
 from sae_dashboard.feature_data_generator import clear_device_activation_cache
 from sae_dashboard.hook_utils import convert_model_name_tl_to_hf
+from sae_dashboard.interp_engine_wrapper import (
+    DEFAULT_GPU_MEMORY_UTILIZATION,
+    INTERP_ENGINE_BACKENDS,
+    InterpEngineWrapper,
+    load_interp_engine_model,
+)
 from sae_dashboard.layout import SaeVisLayoutConfig
 from sae_dashboard.neuronpedia.neuronpedia_converter import NeuronpediaConverter
 from sae_dashboard.neuronpedia.neuronpedia_export import (
@@ -46,6 +53,7 @@ from sae_dashboard.neuronpedia.neuronpedia_export import (
 from sae_dashboard.neuronpedia.neuronpedia_runner_config import NeuronpediaRunnerConfig
 from sae_dashboard.sae_vis_data import SaeVisConfig
 from sae_dashboard.sae_vis_runner import SaeVisRunner
+from sae_dashboard.transformer_lens_wrapper import ActivationConfig
 from sae_dashboard.utils_fns import (
     decode_byte_level_token,
     has_duplicate_rows,
@@ -63,6 +71,104 @@ BG_COLOR_MAP = colors.LinearSegmentedColormap.from_list(
 
 
 DEFAULT_FALLBACK_DEVICE = "cpu"
+
+MODEL_BACKENDS = ("transformer_lens", "huggingface", "interp_engine")
+
+
+def resolve_model_backend(cfg: NeuronpediaRunnerConfig) -> str:
+    """The model backend a run uses: ``cfg.model_backend``, else ``huggingface`` if
+    ``cfg.use_huggingface`` (the older flag), else ``transformer_lens``."""
+    if cfg.model_backend is None:
+        return "huggingface" if cfg.use_huggingface else "transformer_lens"
+    if cfg.model_backend not in MODEL_BACKENDS:
+        raise ValueError(
+            f"model_backend={cfg.model_backend!r} is not one of {MODEL_BACKENDS}."
+        )
+    if cfg.use_huggingface and cfg.model_backend != "huggingface":
+        raise ValueError(
+            f"use_huggingface=True conflicts with model_backend={cfg.model_backend!r}."
+        )
+    return cfg.model_backend
+
+
+def make_to_tokens(
+    tokenizer: PreTrainedTokenizerBase,
+    device: Callable[[], Union[torch.device, str]],
+) -> Callable[..., torch.Tensor]:
+    """A TransformerLens-style ``to_tokens`` for a HuggingFace tokenizer.
+
+    sae_lens' ActivationsStore tokenizes through ``model.to_tokens``; HuggingFace and
+    interp-engine models get this one. ``device`` is called when tokens are moved.
+    """
+
+    def to_tokens(
+        text: Union[str, List[str]],
+        prepend_bos: bool = True,
+        padding_side: str = "right",
+        move_to_device: bool = True,
+        truncate: bool = True,
+    ) -> torch.Tensor:
+        """
+        Convert text to tokens, mimicking TransformerLens behavior.
+
+        TransformerLens explicitly prepends BOS token when prepend_bos=True.
+        HuggingFace tokenizers don't always do this (e.g., GPT-2 doesn't auto-prepend BOS).
+        We need to manually prepend the BOS token to match TransformerLens behavior.
+
+        Args:
+            text: String or list of strings to tokenize
+            prepend_bos: Whether to prepend BOS token
+            padding_side: Which side to pad on
+            move_to_device: Whether to move tokens to model device
+            truncate: Whether to truncate to max length
+        """
+        if isinstance(text, str):
+            text = [text]
+
+        # Set padding side
+        original_padding_side = tokenizer.padding_side
+        tokenizer.padding_side = padding_side
+
+        # Tokenize WITHOUT adding special tokens - we'll handle BOS manually
+        # This matches TransformerLens behavior more closely
+        encoded = tokenizer(
+            text,
+            return_tensors="pt",
+            padding=True,
+            truncation=truncate,
+            add_special_tokens=False,  # Don't auto-add, we handle BOS manually
+        )
+
+        # Restore padding side
+        tokenizer.padding_side = original_padding_side
+
+        tokens = cast(torch.Tensor, encoded["input_ids"])
+
+        # Manually prepend BOS token if requested (matching TransformerLens behavior)
+        if prepend_bos:
+            # Get BOS token ID - use eos_token_id for GPT-2 style models
+            # that use the same token for BOS and EOS
+            bos_token_id = tokenizer.bos_token_id
+            if bos_token_id is None:
+                bos_token_id = tokenizer.eos_token_id
+
+            if bos_token_id is not None:
+                # Create BOS column and prepend
+                bos_column = torch.full(
+                    (tokens.shape[0], 1),
+                    cast(int, bos_token_id),
+                    dtype=tokens.dtype,
+                    device=tokens.device,
+                )
+                tokens = torch.cat([bos_column, tokens], dim=1)
+
+        if move_to_device:
+            tokens = tokens.to(device())
+
+        return tokens
+
+    return to_tokens
+
 
 # TODO: add more anomalies here
 HTML_ANOMALIES = {
@@ -119,7 +225,7 @@ def get_sae_loader(loader_name: str):
 
 
 class NeuronpediaRunner:
-    model: Union[HookedSAETransformer, PreTrainedModel]
+    model: Union[HookedSAETransformer, PreTrainedModel, InterpEngineWrapper]
     tokenizer: Optional[PreTrainedTokenizerBase]
 
     def __init__(
@@ -127,6 +233,10 @@ class NeuronpediaRunner:
         cfg: NeuronpediaRunnerConfig,
     ):
         self.cfg = cfg
+        self.model_backend = resolve_model_backend(cfg)
+        cfg.model_backend = self.model_backend
+        # Code paths that still read the older flag follow the resolved backend.
+        cfg.use_huggingface = self.model_backend == "huggingface"
 
         # Fail fast if Neuronpedia export was requested but required metadata
         # is missing — better to surface this before spending hours generating
@@ -147,8 +257,13 @@ class NeuronpediaRunner:
         self._initialize_model()
         if cfg.tokens_path is None:
             self._setup_activation_store()
+        cache_suffix = (
+            f"_interp-engine-{self.cfg.interp_engine_resolved_backend}"
+            if self.model_backend == "interp_engine"
+            else ""
+        )
         self.cached_activations_dir = Path(
-            f"./cached_activations/{self.model_id}_{self.cfg.sae_set}_{self.hook_name}_{self.sae.cfg.d_sae}width_{self.cfg.n_prompts_total}prompts"
+            f"./cached_activations/{self.model_id}_{self.cfg.sae_set}_{self.hook_name}_{self.sae.cfg.d_sae}width_{self.cfg.n_prompts_total}prompts{cache_suffix}"
         )
         self._setup_output_directory()
         self.vocab_dict = self.get_vocab_dict()
@@ -401,6 +516,15 @@ class NeuronpediaRunner:
         else:
             self.hook_name = self.sae.cfg.metadata["hook_name"]  # type: ignore
 
+        if self.model_backend == "interp_engine":
+            self._initialize_interp_engine_model()
+            if self.cfg.free_unused_model_layers:
+                print(
+                    "free_unused_model_layers: not supported on the interp-engine "
+                    "backend; skipping."
+                )
+            return
+
         if self.cfg.use_huggingface:
             # Use HuggingFace Transformers directly instead of TransformerLens
             print(f"Loading HuggingFace model: {self.model_id}")
@@ -514,6 +638,60 @@ class NeuronpediaRunner:
         if self.cfg.free_unused_model_layers:
             self._free_unused_model_layers()
 
+    def _hf_model_path(self) -> str:
+        """The HuggingFace repo id (or local path) to load the model from."""
+        if self.cfg.hf_model_path:
+            return self.cfg.hf_model_path
+        assert self.model_id is not None  # for type narrowing
+        model_path = convert_model_name_tl_to_hf(self.model_id)
+        if model_path != self.model_id:
+            print(f"Converted model name: {self.model_id} -> {model_path}")
+        return model_path
+
+    def _initialize_interp_engine_model(self):
+        """Load the model with interp-engine (eager or vLLM backend).
+
+        The backend is chosen once here (see ``select_interp_engine_backend``) and recorded on
+        the config, so it lands in run_settings.json.
+        """
+        model_path = self._hf_model_path()
+        print(f"Loading interp-engine model: {model_path}")
+        if self.sae_from_pretrained_kwargs:
+            print(
+                "Note: model_from_pretrained_kwargs are TransformerLens loading options and are "
+                f"not applied on the interp-engine backend: {self.sae_from_pretrained_kwargs}"
+            )
+        hook_name = str(self.hook_name)
+        device = self.cfg.model_device
+        model, choice = load_interp_engine_model(
+            model_path,
+            [hook_name],
+            backend=self.cfg.interp_engine_backend,
+            device=device if device not in (None, "") else None,
+            dtype=self.cfg.model_dtype or "float32",
+            gpu_memory_utilization=self.cfg.interp_engine_gpu_memory_utilization,
+        )
+        self.cfg.interp_engine_resolved_backend = choice.backend
+        self.cfg.interp_engine_backend_reason = choice.reason
+
+        self.model = InterpEngineWrapper(
+            model,
+            ActivationConfig(primary_hook_point=hook_name, auxiliary_hook_points=[]),
+            backend=choice.backend,
+            backend_reason=choice.reason,
+        )
+
+        tokenizer = model.tokenizer
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        if tokenizer.pad_token_id is None:
+            tokenizer.pad_token_id = tokenizer.eos_token_id
+        self.tokenizer = tokenizer
+        # sae_lens' ActivationsStore only tokenizes through the model (to_tokens / tokenizer).
+        self.activations_store_model = SimpleNamespace(
+            tokenizer=tokenizer, to_tokens=make_to_tokens(tokenizer, lambda: "cpu")
+        )
+
     def _add_to_tokens_method(self):
         """
         Add a to_tokens method to the HuggingFace model for compatibility with sae_lens.
@@ -523,74 +701,8 @@ class NeuronpediaRunner:
         """
         tokenizer = self.tokenizer
         assert tokenizer is not None  # for type narrowing
-        model = self.model
-
-        def to_tokens(
-            text: Union[str, List[str]],
-            prepend_bos: bool = True,
-            padding_side: str = "right",
-            move_to_device: bool = True,
-            truncate: bool = True,
-        ) -> torch.Tensor:
-            """
-            Convert text to tokens, mimicking TransformerLens behavior.
-
-            TransformerLens explicitly prepends BOS token when prepend_bos=True.
-            HuggingFace tokenizers don't always do this (e.g., GPT-2 doesn't auto-prepend BOS).
-            We need to manually prepend the BOS token to match TransformerLens behavior.
-
-            Args:
-                text: String or list of strings to tokenize
-                prepend_bos: Whether to prepend BOS token
-                padding_side: Which side to pad on
-                move_to_device: Whether to move tokens to model device
-                truncate: Whether to truncate to max length
-            """
-            if isinstance(text, str):
-                text = [text]
-
-            # Set padding side
-            original_padding_side = tokenizer.padding_side
-            tokenizer.padding_side = padding_side
-
-            # Tokenize WITHOUT adding special tokens - we'll handle BOS manually
-            # This matches TransformerLens behavior more closely
-            encoded = tokenizer(
-                text,
-                return_tensors="pt",
-                padding=True,
-                truncation=truncate,
-                add_special_tokens=False,  # Don't auto-add, we handle BOS manually
-            )
-
-            # Restore padding side
-            tokenizer.padding_side = original_padding_side
-
-            tokens = cast(torch.Tensor, encoded["input_ids"])
-
-            # Manually prepend BOS token if requested (matching TransformerLens behavior)
-            if prepend_bos:
-                # Get BOS token ID - use eos_token_id for GPT-2 style models
-                # that use the same token for BOS and EOS
-                bos_token_id = tokenizer.bos_token_id
-                if bos_token_id is None:
-                    bos_token_id = tokenizer.eos_token_id
-
-                if bos_token_id is not None:
-                    # Create BOS column and prepend
-                    bos_column = torch.full(
-                        (tokens.shape[0], 1),
-                        cast(int, bos_token_id),
-                        dtype=tokens.dtype,
-                        device=tokens.device,
-                    )
-                    tokens = torch.cat([bos_column, tokens], dim=1)
-
-            if move_to_device:
-                device = next(model.parameters()).device
-                tokens = tokens.to(device)
-
-            return tokens
+        model = cast(PreTrainedModel, self.model)
+        to_tokens = make_to_tokens(tokenizer, lambda: next(model.parameters()).device)
 
         # Monkey-patch the method onto the model
         import types
@@ -769,15 +881,21 @@ class NeuronpediaRunner:
         """Set up the activation store for data generation."""
         # set the context size to the number of tokens in the prompt
         self.sae.cfg.metadata.context_size = self.cfg.n_tokens_in_prompt  # type: ignore
+        store_model: Any = (
+            self.activations_store_model
+            if self.model_backend == "interp_engine"
+            else self.model
+        )
         self.activations_store = ActivationsStore.from_sae(
-            # HF models get a monkey-patched to_tokens() for this (see _add_to_tokens_method)
-            model=self.model,  # pyright: ignore[reportArgumentType]
+            # HF models get a monkey-patched to_tokens() for this (see _add_to_tokens_method);
+            # interp-engine models a tokenizer-only stand-in (see _initialize_interp_engine_model)
+            model=store_model,
             sae=self.sae,  # type: ignore
             dataset=self.cfg.huggingface_dataset_path,
             streaming=True,
             context_size=self.cfg.n_tokens_in_prompt,
             store_batch_size_prompts=8,  # these don't matter
-            n_batches_in_buffer=16,  # these don't matter
+            n_sequences_in_buffer=16,  # these don't matter
             disable_concat_sequences=True,
             device=self.cfg.activation_store_device or "cpu",
         )
@@ -987,7 +1105,9 @@ class NeuronpediaRunner:
         vocab_dict = new_vocab_dict
 
         # Get vocab size from the appropriate source
-        if self.cfg.use_huggingface:
+        if self.model_backend == "interp_engine":
+            vocab_size = cast(InterpEngineWrapper, self.model).cfg.d_vocab
+        elif self.cfg.use_huggingface:
             vocab_size = getattr(self.model.config, "vocab_size", len(vocab_dict))
         else:
             vocab_size = cast(HookedSAETransformer, self.model).cfg.d_vocab
@@ -1108,7 +1228,8 @@ class NeuronpediaRunner:
                     corrcoef_device=self.cfg.corrcoef_device,
                     activation_cache_gpu_gb=self.cfg.activation_cache_gpu_gb,
                     use_dfa=self.cfg.use_dfa,
-                    use_huggingface=self.cfg.use_huggingface,
+                    use_huggingface=self.model_backend == "huggingface",
+                    use_interp_engine=self.model_backend == "interp_engine",
                 )
 
                 t_batch = time.perf_counter()
@@ -1116,7 +1237,9 @@ class NeuronpediaRunner:
                     encoder=self.sae,  # type: ignore
                     model=self.model,
                     tokens=tokens,
-                    tokenizer=self.tokenizer if self.cfg.use_huggingface else None,
+                    tokenizer=(
+                        self.tokenizer if self.model_backend == "huggingface" else None
+                    ),
                 )
 
                 t_computed = time.perf_counter()
@@ -1124,7 +1247,10 @@ class NeuronpediaRunner:
                 self.cfg.model_id = self.model_id
                 self.cfg.layer = self.layer
                 json_object = NeuronpediaConverter.convert_to_np_json(
-                    self.model, feature_data, self.cfg, self.vocab_dict
+                    self.model,  # type: ignore[arg-type]  # converter does not read the model
+                    feature_data,
+                    self.cfg,
+                    self.vocab_dict,
                 )
                 # Write to a temporary name and rename, so a batch file only exists once it is complete and
                 # the "skip batches whose file exists" resume never keeps a partial file.
@@ -1390,6 +1516,34 @@ def main():
         "This enables support for models not available in TransformerLens.",
     )
     parser.add_argument(
+        "--model-backend",
+        choices=MODEL_BACKENDS,
+        default=None,
+        help=(
+            "How to run the model: 'transformer_lens' (default), 'huggingface' (same as "
+            "--huggingface), or 'interp_engine' (interp-engine, on its vLLM or eager backend; "
+            "needs the interp-engine extra)."
+        ),
+    )
+    parser.add_argument(
+        "--interp-engine-backend",
+        choices=INTERP_ENGINE_BACKENDS,
+        default="auto",
+        help=(
+            "With --model-backend interp_engine: 'auto' (vLLM if it is installed, supports the "
+            "architecture and serves the SAE's hook point, else eager), 'vllm' or 'eager'."
+        ),
+    )
+    parser.add_argument(
+        "--interp-engine-gpu-memory-utilization",
+        type=float,
+        default=DEFAULT_GPU_MEMORY_UTILIZATION,
+        help=(
+            "Fraction of GPU memory vLLM may preallocate (interp-engine vLLM backend only). "
+            "Leave room for the SAE."
+        ),
+    )
+    parser.add_argument(
         "--layer-num",
         type=int,
         default=None,
@@ -1534,6 +1688,9 @@ def main():
         use_skip_transcoder=args.use_skip_transcoder,
         sae_converter_name=args.sae_converter_name,
         use_huggingface=args.huggingface,
+        model_backend=args.model_backend,
+        interp_engine_backend=args.interp_engine_backend,
+        interp_engine_gpu_memory_utilization=args.interp_engine_gpu_memory_utilization,
         layer=args.layer_num,
         ignore_high_activation_norm_multiple=args.ignore_high_activation_norm_multiple,
         show_first_token=args.show_first_token,

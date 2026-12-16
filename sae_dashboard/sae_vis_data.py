@@ -63,6 +63,9 @@ class SaeVisConfig:
     use_huggingface: bool = (
         False  # If True, use HuggingFace Transformers directly instead of TransformerLens
     )
+    # If True, the model passed to SaeVisRunner.run is an interp-engine model (or an
+    # InterpEngineWrapper around one), on its eager or vLLM backend.
+    use_interp_engine: bool = False
 
     # Vis
     feature_centric_layout: SaeVisLayoutConfig = field(

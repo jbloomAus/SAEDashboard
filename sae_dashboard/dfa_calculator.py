@@ -34,8 +34,11 @@ class DFACalculator:
         if not feature_indices:
             return {}
 
-        v = activations[f"blocks.{layer_num}.attn.hook_v"]
-        attn_weights = activations[f"blocks.{layer_num}.attn.hook_pattern"]
+        # Compute where the SAE lives: the activations may come back on CPU (from the activation
+        # cache on disk, or from a vLLM worker).
+        device = self.sae.W_enc.device
+        v = activations[f"blocks.{layer_num}.attn.hook_v"].to(device)
+        attn_weights = activations[f"blocks.{layer_num}.attn.hook_pattern"].to(device)
 
         if self.use_gqa:
             per_src_pos_dfa = self.calculate_gqa_intermediate_tensor(

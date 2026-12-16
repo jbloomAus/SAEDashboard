@@ -19,7 +19,7 @@ def setup_test_environment() -> (  # type: ignore
         # Set up a small-scale test environment
         device = "cpu"  # Use CUDA for testing
         model = HookedTransformer.from_pretrained("gpt2-small", device=device)
-        sae, _, _ = SAE.from_pretrained(
+        sae = SAE.from_pretrained(
             release="gpt2-small-hook-z-kk", sae_id="blocks.5.hook_z", device=device
         )
         sae.fold_W_dec_norm()  # type: ignore
@@ -33,7 +33,7 @@ def setup_test_environment() -> (  # type: ignore
             dataset="Skylion007/openwebtext",
             streaming=True,
             store_batch_size_prompts=16,
-            n_batches_in_buffer=8,
+            n_sequences_in_buffer=8,
             device=device,
         )  # type: ignore
 

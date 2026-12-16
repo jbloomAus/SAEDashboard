@@ -89,7 +89,7 @@ def make_token_store(
         hook_head_index=hook_head_index,
         context_size=context_size,
         d_in=d_in,
-        n_batches_in_buffer=16,  # unused: we only read tokens
+        n_sequences_in_buffer=16,  # unused: we only read tokens
         total_training_tokens=10**9,
         store_batch_size_prompts=8,
         train_batch_size_tokens=4096,

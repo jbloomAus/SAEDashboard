@@ -23,7 +23,7 @@ from jaxtyping import Bool, Float, Int
 from sae_lens import ActivationsStore
 from torch import Tensor
 from tqdm import tqdm
-from transformer_lens import utils
+from transformer_lens.utilities import to_numpy
 from transformers import PreTrainedTokenizerBase
 
 T = TypeVar("T")
@@ -447,7 +447,7 @@ class TopK:
         if tensor_mask is None or not tensor_mask.any():
             k = min(self.k, tensor.shape[-1])
             topk = tensor.topk(k=k, largest=self.largest)
-            return utils.to_numpy(topk.values), utils.to_numpy(topk.indices)
+            return to_numpy(topk.values), to_numpy(topk.indices)
 
         # Get the topk of the tensor, but only computed over the values of the tensor which are nontrivial
         if tensor_mask.shape != tensor.shape[:-1]:
@@ -470,7 +470,7 @@ class TopK:
         )  # shape [... k]
         topk_values[tensor_mask] = topk.values
 
-        return utils.to_numpy(topk_values), utils.to_numpy(topk_indices)
+        return to_numpy(topk_values), to_numpy(topk_indices)
 
 
 def _rounded_ticks(step: float, n: int) -> list[float]:
