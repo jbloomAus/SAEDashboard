@@ -13,6 +13,10 @@ python = "^3.10"
 # the default PyPI wheel covers (sm_50…sm_90). Works for every NVIDIA GPU from
 # Maxwell through Blackwell with zero extra steps after `poetry install`.
 torch = { version = "^2.7.1,<2.8.0", source = "pytorch-cu128" }
+# decode-clt depends on torchaudio with no upper bound; without this pin the
+# resolver picks a torchaudio built for a newer torch/CUDA, and transformers 5
+# imports torchaudio at load time, so every import fails (libcudart.so.13).
+torchaudio = { version = "^2.7.1,<2.8.0", source = "pytorch-cu128" }
 einops = ">=0.7.0"
 datasets = "^3.0.0"
 dataclasses-json = "^0.6.4"
