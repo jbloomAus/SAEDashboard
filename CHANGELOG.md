@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## v0.9.1 (2026-12-16)
+
+### Fix
+
+* fix: limit quantile to max 16 million elements (#36) ([`08ba92a`](https://github.com/jbloomAus/SAEDashboard/commit/08ba92aaf1366986b194450e1c3e8eace5e0d4f6))
+
 ## v0.9.0 (2026-12-16)
 
 ### Fix
