@@ -473,6 +473,33 @@ class TopK:
         return utils.to_numpy(topk_values), utils.to_numpy(topk_indices)
 
 
+def _rounded_ticks(step: float, n: int) -> list[float]:
+    """
+    `[round(step * i, 1) for i in range(1, n + 1)]`, built run by run.
+
+    When a histogram's range is under 0.3 the tick step collapses to 1e-6, and `n` can reach the tens of thousands
+    (or more) for a single histogram. `round(step * i, 1)` is monotone in `i`, so equal values form contiguous runs:
+    we find where each run ends by bisection and repeat its value, which gives the same list in far fewer steps.
+    """
+    if n <= 64:
+        return [round(step * i, 1) for i in range(1, n + 1)]
+    out: list[float] = []
+    i = 1
+    while i <= n:
+        value = round(step * i, 1)
+        # Last index in [i, n] whose rounded tick still equals `value`
+        lo, hi = i, n
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if round(step * mid, 1) == value:
+                lo = mid
+            else:
+                hi = mid - 1
+        out.extend([value] * (lo - i + 1))
+        i = lo + 1
+    return out
+
+
 def merge_lists(*lists: Iterable[T]) -> list[T]:
     """
     Merges a bunch of lists into a single list.
@@ -1157,11 +1184,34 @@ class HistogramData:
         max_value = data.max().item()
         min_value = data.min().item()
 
+        # Calculate the heights of each bin
+        bar_heights = torch.histc(data, bins=n_bins).int().tolist()
+        return cls.from_bar_heights(  # pyright: ignore[reportAttributeAccessIssue]
+            bar_heights=bar_heights,
+            min_value=min_value,
+            max_value=max_value,
+            n_bins=n_bins,
+            tickmode=tickmode,
+            title=title,
+        )
+
+    @classmethod
+    def from_bar_heights(
+        cls: Type[T],
+        bar_heights: list[int],
+        min_value: float,
+        max_value: float,
+        n_bins: int,
+        tickmode: Literal["ints", "5 ticks"],
+        title: str | None,
+    ) -> T:
+        """
+        Builds the histogram from precomputed bin counts and the data's min / max. `from_data` uses this, and so does
+        the batched path in `batched_histogram_counts`, so both produce the same bar values and ticks.
+        """
         # Divide range up into 40 bins
         bin_size = (max_value - min_value) / n_bins
         bin_edges = torch.linspace(min_value, max_value, n_bins + 1)
-        # Calculate the heights of each bin
-        bar_heights = torch.histc(data, bins=n_bins).int().tolist()
         bar_values = [round(x, 5) for x in (bin_edges[:-1] + bin_size / 2).tolist()]
 
         # Choose tickvalues
@@ -1181,13 +1231,14 @@ class HistogramData:
                 tickrange = 0.1 * int(1e-4 + -min_value / (3 * 0.1)) + 1e-6
                 num_negative_ticks = 3
                 num_positive_ticks = int(max_value / tickrange)
-            # Tick values = merged list of negative ticks, zero, positive ticks
+            # Tick values = merged list of negative ticks, zero, positive ticks, each rounded to 1 decimal place
+            negative_ticks = _rounded_ticks(-tickrange, num_negative_ticks)
+            negative_ticks.reverse()
             tick_vals = merge_lists(
-                reversed([-tickrange * i for i in range(1, 1 + num_negative_ticks)]),
-                [0],  # zero (always is a tick)
-                [tickrange * i for i in range(1, 1 + num_positive_ticks)],
+                negative_ticks,
+                [round(0, 1)],  # zero (always is a tick)
+                _rounded_ticks(tickrange, num_positive_ticks),
             )
-            tick_vals = [round(t, 1) for t in tick_vals]
 
         return cls(  # type: ignore
             bar_heights=bar_heights,  # type: ignore
@@ -1195,6 +1246,74 @@ class HistogramData:
             tick_vals=tick_vals,  # type: ignore
             title=title,  # type: ignore
         )
+
+
+@torch.inference_mode()
+def batched_histogram_counts(
+    data: Float[Tensor, "rows n"],
+    n_bins: int,
+    valid: Bool[Tensor, "rows n"] | None = None,
+) -> tuple[list[list[int]], list[float], list[float], list[int]]:
+    """
+    Per-row `torch.histc(row[valid_row], bins=n_bins)` for every row at once.
+
+    On CUDA this reproduces CUDA histc exactly (same float32 arithmetic for the bin index, the last bin closed at the
+    top, and the `min == max` case widened by 1 on each side), so the counts match calling histc row by row. Other
+    devices' histc kernels bin differently (the CPU one searches the bin edges), so there we call histc per row. Rows
+    with no valid elements get empty counts.
+
+    Returns:
+        counts: bin counts per row ([] for a row with no valid elements)
+        mins, maxs: float32 min / max of each row's valid elements, as Python floats (0.0 when empty)
+        n_valid: number of valid elements per row
+    """
+    data = data.to(torch.float32)
+    rows = data.shape[0]
+    if data.device.type != "cuda":
+        counts: list[list[int]] = []
+        mins: list[float] = []
+        maxs: list[float] = []
+        n_valid_list: list[int] = []
+        for i in range(rows):
+            row = data[i] if valid is None else data[i][valid[i]]
+            n_valid_list.append(row.numel())
+            if row.numel() == 0:
+                counts.append([])
+                mins.append(0.0)
+                maxs.append(0.0)
+            else:
+                counts.append(torch.histc(row, bins=n_bins).int().tolist())
+                mins.append(row.min().item())
+                maxs.append(row.max().item())
+        return counts, mins, maxs, n_valid_list
+
+    if valid is None:
+        valid = torch.ones_like(data, dtype=torch.bool)
+    n_valid_t = valid.sum(dim=-1)
+    inf = torch.tensor(float("inf"), device=data.device, dtype=torch.float32)
+    mins_t = torch.where(valid, data, inf).amin(dim=-1)
+    maxs_t = torch.where(valid, data, -inf).amax(dim=-1)
+    has_data = n_valid_t > 0
+    mins_t = torch.where(has_data, mins_t, torch.zeros_like(mins_t))
+    maxs_t = torch.where(has_data, maxs_t, torch.zeros_like(maxs_t))
+
+    # histc widens a degenerate range by 1 on each side (in the input dtype)
+    lo = torch.where(mins_t == maxs_t, mins_t - 1, mins_t)
+    hi = torch.where(mins_t == maxs_t, maxs_t + 1, maxs_t)
+    # Same op order and rounding as histc's getBin: (x - min) * nbins / (max - min), truncated
+    bins = ((data - lo[:, None]) * n_bins / (hi - lo)[:, None]).to(torch.int64)
+    bins = torch.where(bins == n_bins, bins - 1, bins)
+    flat = (bins + torch.arange(rows, device=data.device)[:, None] * n_bins)[valid]
+    counts_t = torch.bincount(flat, minlength=rows * n_bins).view(rows, n_bins)
+
+    n_valid = n_valid_t.tolist()
+    counts_list = counts_t.tolist()
+    return (
+        [c if n > 0 else [] for c, n in zip(counts_list, n_valid)],
+        mins_t.tolist(),
+        maxs_t.tolist(),
+        n_valid,
+    )
 
 
 def max_or_1(mylist: Sequence[float | int], abs: bool = False) -> float | int:

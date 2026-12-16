@@ -20,12 +20,30 @@ from sae_dashboard.transformer_lens_wrapper import (
     TransformerLensWrapper,
     to_resid_direction,
 )
-from sae_dashboard.utils_fns import RollingCorrCoef
+from sae_dashboard.utils_fns import MAX_QUANTILE, RollingCorrCoef
 
 Arr = np.ndarray
 
 # Type alias for model wrapper types
 ModelWrapperType = Union[TransformerLensWrapper, HuggingFaceModelWrapper]
+
+# Model activations kept on the GPU between feature batches (see `SaeVisConfig.activation_cache_gpu_gb`), keyed by
+# the on-disk cache path they stand in for. Module-level because each feature batch builds a new generator.
+_device_activation_cache: Dict[str, Dict[str, Tensor]] = {}
+_device_activation_cache_bytes = 0
+# Free memory to leave on the device when deciding whether a minibatch fits in the cache, on top of the reserve for
+# the feature statistics stage (see `FeatureDataGenerator._device_cache_reserve_bytes`)
+_DEVICE_CACHE_HEADROOM_BYTES = 2 * 2**30
+# Peak extra memory of `FeatureStatistics.create` per element of a quantile batch (features x tokens): measured at
+# ~9.7 GiB for 64 features x 3.1M tokens (the float32 copy, `torch.quantile`'s sort and the frac_nonzero temporaries)
+_QUANTILE_BYTES_PER_ELEMENT = 52
+
+
+def clear_device_activation_cache() -> None:
+    """Drop the model activations kept on the GPU between feature batches."""
+    global _device_activation_cache_bytes
+    _device_activation_cache.clear()
+    _device_activation_cache_bytes = 0
 
 
 class FeatureDataGenerator:
@@ -82,14 +100,20 @@ class FeatureDataGenerator:
         feature_indices: list[int],
         progress: list[tqdm] | None = None,  # type: ignore
     ):  # type: ignore
-        # Create lists to store the feature activations & final values of the residual stream
-        all_feat_acts = []
+        # Feature activations for every prompt, filled minibatch by minibatch. Preallocated (once the first
+        # minibatch gives the shape) rather than concatenated at the end, which would briefly hold two copies.
+        all_feat_acts: Tensor | None = None
+        n_prompts_total = sum(len(minibatch) for minibatch in self.token_minibatches)
+        prompt_offset = 0
         all_dfa_results = {feature_idx: {} for feature_idx in feature_indices}
         total_prompts = 0
 
         # Create objects to store the data for computing rolling stats
-        corrcoef_neurons = RollingCorrCoef()
-        corrcoef_encoder = RollingCorrCoef(indices=feature_indices, with_self=True)
+        corrcoef_device = torch.device(self.cfg.corrcoef_device or "cpu")
+        corrcoef_neurons = RollingCorrCoef(device=corrcoef_device)
+        corrcoef_encoder = RollingCorrCoef(
+            indices=feature_indices, with_self=True, device=corrcoef_device
+        )
 
         # Get encoder & decoder directions
         feature_out_dir = self.encoder.W_dec[feature_indices]  # [feats d_autoencoder]
@@ -161,12 +185,23 @@ class FeatureDataGenerator:
                 corrcoef_encoder=corrcoef_encoder,
             )
 
-            # Add these to the lists (we'll eventually concat)
-            all_feat_acts.append(feature_acts)
+            if all_feat_acts is None:
+                all_feat_acts = torch.empty(
+                    (n_prompts_total, *feature_acts.shape[1:]),
+                    dtype=feature_acts.dtype,
+                    device=feature_acts.device,
+                )
+            all_feat_acts[prompt_offset : prompt_offset + len(feature_acts)] = (
+                feature_acts
+            )
+            prompt_offset += len(feature_acts)
+            del feature_acts
 
             # Calculate DFA
             if self.cfg.use_dfa and self.dfa_calculator:
-                max_value_indices = torch.argmax(feature_acts, dim=1)
+                max_value_indices = torch.argmax(
+                    all_feat_acts[prompt_offset - len(minibatch) : prompt_offset], dim=1
+                )
                 batch_dfa_results = self.dfa_calculator.calculate(
                     model_activation_dict,
                     self.model.hook_layer,  # type: ignore
@@ -194,7 +229,7 @@ class FeatureDataGenerator:
             if progress is not None:
                 progress[0].update(1)
 
-        all_feat_acts = torch.cat(all_feat_acts, dim=0)
+        assert all_feat_acts is not None and prompt_offset == n_prompts_total
 
         return (
             all_feat_acts,
@@ -219,7 +254,10 @@ class FeatureDataGenerator:
         """
         if self.cfg.cache_dir is not None:
             cache_path = self.cfg.cache_dir / f"model_activations_{minibatch_index}.pt"
-            if use_cache and cache_path.exists():
+            cached_on_device = _device_activation_cache.get(str(cache_path))
+            if use_cache and cached_on_device is not None:
+                activation_dict = cached_on_device
+            elif use_cache and cache_path.exists():
                 # Removed duplicate assignment. mmap=True enables memory-mapped file I/O which allows
                 # lazy loading of tensors without reading the entire file into memory upfront, making
                 # it faster for large cached activation files. weights_only=False allows loading the
@@ -228,17 +266,60 @@ class FeatureDataGenerator:
                 activation_dict = torch.load(
                     cache_path, map_location="cpu", weights_only=False, mmap=True
                 )
+                self._maybe_cache_on_device(cache_path, activation_dict)
             else:
                 activation_dict = self.model.forward(
                     minibatch_tokens.to("cpu"), return_logits=False  # type: ignore
                 )
-                save_tensor_dict_torch(activation_dict, cache_path)
+                # Kept on the device instead of on disk when it fits the budget
+                if not self._maybe_cache_on_device(cache_path, activation_dict):
+                    save_tensor_dict_torch(activation_dict, cache_path)
         else:
             activation_dict = self.model.forward(
                 minibatch_tokens.to("cpu"), return_logits=False  # type: ignore
             )
 
         return activation_dict
+
+    def _maybe_cache_on_device(
+        self, cache_path: Path, activation_dict: Dict[str, Tensor]
+    ) -> bool:
+        """
+        Keep this minibatch's model activations on the encoder's device for the next feature batches, if
+        `cfg.activation_cache_gpu_gb` leaves room. Returns whether it was kept.
+        """
+        global _device_activation_cache_bytes
+        budget_bytes = int(self.cfg.activation_cache_gpu_gb * 2**30)
+        device = self.encoder.device
+        if budget_bytes <= 0 or torch.device(device).type != "cuda":
+            return False
+        n_bytes = sum(t.numel() * t.element_size() for t in activation_dict.values())
+        if _device_activation_cache_bytes + n_bytes > budget_bytes:
+            return False
+        free_bytes, _ = torch.cuda.mem_get_info(device)
+        if free_bytes - n_bytes < self._device_cache_reserve_bytes():
+            return False
+        _device_activation_cache[str(cache_path)] = {
+            k: v.to(device) for k, v in activation_dict.items()
+        }
+        _device_activation_cache_bytes += n_bytes
+        return True
+
+    def _device_cache_reserve_bytes(self) -> int:
+        """
+        Free memory the cache must leave on the device: the later stages of each feature batch (above all the
+        quantiles in `FeatureStatistics.create`) need it after the activations are cached.
+        """
+        n_tokens = min(
+            sum(minibatch.numel() for minibatch in self.token_minibatches),
+            MAX_QUANTILE,
+        )
+        quantile_bytes = (
+            _QUANTILE_BYTES_PER_ELEMENT
+            * self.cfg.quantile_feature_batch_size
+            * n_tokens
+        )
+        return _DEVICE_CACHE_HEADROOM_BYTES + quantile_bytes
 
     @torch.inference_mode()
     def update_rolling_coefficients(
