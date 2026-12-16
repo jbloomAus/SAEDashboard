@@ -19,6 +19,9 @@ torch = { version = "^2.7.1,<2.8.0", source = "pytorch-cu128" }
 torchaudio = { version = "^2.7.1,<2.8.0", source = "pytorch-cu128" }
 einops = ">=0.7.0"
 datasets = "^3.0.0"
+# transformer-lens caps numpy<2, and pyarrow 26 needs numpy>=2 at import
+# without declaring it, so cap pyarrow below 26.
+pyarrow = ">=15.0.0,<26.0.0"
 dataclasses-json = "^0.6.4"
 jaxtyping = "^0.2.28"
 transformer-lens = "^2.2.0"
