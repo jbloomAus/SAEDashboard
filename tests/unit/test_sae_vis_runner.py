@@ -10,7 +10,10 @@ from torch import Tensor
 from transformer_lens import HookedTransformer
 
 from sae_dashboard.components_config import SequencesConfig
-from sae_dashboard.data_writing_fns import save_feature_centric_vis
+from sae_dashboard.data_writing_fns import (
+    save_feature_centric_vis,
+    save_prompt_centric_vis,
+)
 from sae_dashboard.sae_vis_data import SaeVisConfig, SaeVisData
 from sae_dashboard.sae_vis_runner import SaeVisRunner
 
@@ -190,6 +193,42 @@ def test_SaeVisData_create_and_save_feature_centric_vis(
             assert f.read() in html_contents
 
     assert json.dumps(sae_vis_data.feature_stats.aggdata) in html_contents
+
+
+def test_save_prompt_centric_vis(
+    sae_vis_data: SaeVisData,
+    tmp_path: Path,
+):
+    # tmp_path = Path(".") # when you want to manually inspect it.
+    save_path = tmp_path / "prompt_centric_vis.html"
+    prompt = "Hello world, this is a prompt"
+    save_prompt_centric_vis(
+        sae_vis_data,
+        prompt=prompt,
+        filename=save_path,
+        metric="act_size",
+        seq_pos=1,
+    )
+    assert save_path.exists()
+    html_contents = save_path.read_text()
+
+    # the CSS should be inlined in the HTML
+    css_files = list((ROOT_DIR / "sae_dashboard" / "css").glob("*.css"))
+    assert len(css_files) > 0
+    for css_file in css_files:
+        assert css_file.read_text() in html_contents
+
+    # the dropdowns should list the prompt's tokens, starting on the requested metric & seq pos
+    str_toks = sae_vis_data.model.tokenizer.tokenize(prompt)  # type: ignore
+    for i, tok in enumerate(str_toks):
+        assert json.dumps(f"{tok!r} ({i})")[1:-1] in html_contents
+    assert json.dumps(f"act_size|{str_toks[1]!r} (1)")[1:-1] in html_contents
+
+    # the prompt data should line up with the prompt's tokens (no BOS position)
+    for feature_data in sae_vis_data.feature_data_dict.values():
+        assert feature_data.prompt_data is not None
+        assert len(feature_data.prompt_data.token_ids) == len(str_toks)
+        assert len(feature_data.prompt_data.feat_acts) == len(str_toks)
 
 
 def test_SaeVisData_save_json_snapshot(
