@@ -28,6 +28,13 @@ from sae_dashboard.hook_utils import (
     get_submodule_by_path,
     transformer_lens_to_hf_hook,
 )
+from sae_dashboard.looped_model_utils import (
+    LoopConfig,
+    PassCounter,
+    get_loop_config,
+    make_counters_reset_hook,
+    register_pass_hook,
+)
 
 DTYPES = {
     "float32": torch.float32,
@@ -89,7 +96,12 @@ class HuggingFaceModelWrapper(nn.Module):
             for hp in activation_config.auxiliary_hook_points
         ]
 
-        # Determine layer for early stopping
+        # Looped (weight-shared, multi-pass) models: hook-name layer indices are
+        # *effective* layers, mapped to (physical layer, pass). See
+        # sae_dashboard/looped_model_utils.py.
+        self.loop_config: Optional[LoopConfig] = get_loop_config(model)
+
+        # Determine layer for early stopping (an effective layer for looped models)
         self.hook_layer = self.primary_hook_info.layer_index
 
         # Detect model architecture and get layer path pattern
@@ -110,9 +122,15 @@ class HuggingFaceModelWrapper(nn.Module):
             return "model.layers.{}"
 
     def _get_layer_module(self, layer_index: int) -> nn.Module:
-        """Get the transformer layer module at the given index."""
+        """Get the transformer layer module at the given (physical) index."""
         path = self._layer_path_template.format(layer_index)
         return get_submodule_by_path(self.model, path)
+
+    def _physical_layer_and_pass(self, layer_index: int) -> Tuple[int, int]:
+        """Map a hook-name layer index to (physical layer, pass index)."""
+        if self.loop_config is None:
+            return layer_index, 0
+        return self.loop_config.effective_to_physical(layer_index)
 
     def _get_unembed_matrix(self) -> Tensor:
         """Get the unembedding (lm_head) weight matrix."""
@@ -178,18 +196,26 @@ class HuggingFaceModelWrapper(nn.Module):
         # Move tokens to model device
         device = next(self.model.parameters()).device
         tokens = tokens.to(device)
+        self._batch_shape = tuple(tokens.shape)
 
         try:
             # Register hooks for all hook points we need to capture
             all_hook_infos = [self.primary_hook_info] + self.auxiliary_hook_infos
 
+            counters: List[PassCounter] = []
             for hook_info in all_hook_infos:
-                handle = self._register_activation_hook(hook_info, activation_dict)
+                handle = self._register_activation_hook(
+                    hook_info, activation_dict, counters
+                )
                 handles.append(handle)
 
             # Register hook for early stopping after the target layer
-            stop_handle = self._register_stop_hook()
+            stop_handle = self._register_stop_hook(counters)
             handles.append(stop_handle)
+
+            # Pass counters must restart at every forward. Registered last so it
+            # runs right before the model's own forward.
+            handles.append(make_counters_reset_hook(self.model, counters))
 
             # Run forward pass
             try:
@@ -213,14 +239,18 @@ class HuggingFaceModelWrapper(nn.Module):
         return activation_dict
 
     def _register_activation_hook(
-        self, hook_info: HookInfo, activation_dict: Dict[str, Tensor]
+        self,
+        hook_info: HookInfo,
+        activation_dict: Dict[str, Tensor],
+        counters: Optional[List[PassCounter]] = None,
     ) -> torch.utils.hooks.RemovableHandle:
         """Register a hook to capture activations."""
 
         # Get the module to hook
         module = self._get_module_for_hook(hook_info)
+        _, pass_index = self._physical_layer_and_pass(hook_info.layer_index)
 
-        def hook_fn(module: nn.Module, input: Any, output: Any) -> None:
+        def capture_fn(module: nn.Module, input: Any, output: Any) -> None:
             if hook_info.capture_output:
                 # Capture output
                 if isinstance(output, tuple) and hook_info.output_index is not None:
@@ -238,48 +268,120 @@ class HuggingFaceModelWrapper(nn.Module):
             if isinstance(act, Tensor):
                 activation_dict[hook_info.transformer_lens_name] = act.to(self.dtype)
 
-        return module.register_forward_hook(hook_fn)
+        hook_fn = (
+            self._moe_neuron_hook(hook_info, activation_dict)
+            if hook_info.hook_type == "mlp.hook_post"
+            else capture_fn
+        )
 
-    def _register_stop_hook(self) -> torch.utils.hooks.RemovableHandle:
+        if self.loop_config is None:
+            return module.register_forward_hook(hook_fn)
+        counter = PassCounter()
+        if counters is not None:
+            counters.append(counter)
+        return register_pass_hook(module, pass_index, hook_fn, counter)
+
+    def _moe_neuron_hook(
+        self, hook_info: HookInfo, activation_dict: Dict[str, Tensor]
+    ) -> Any:
+        """
+        Forward hook for a mixture-of-experts ``experts`` module (HF
+        ``*Experts(hidden_states, top_k_index, top_k_weights)`` convention, with
+        3D ``gate_up_proj``/``down_proj`` params and an ``_apply_gate`` method).
+
+        Neuron ``e * d_ff + u`` is hidden unit ``u`` of expert ``e`` after the
+        gated activation and before ``down_proj``, *not* scaled by the routing
+        weight. Tokens not routed to expert ``e`` get 0 for all its neurons.
+        Result shape: [batch, seq, n_experts * d_ff].
+        """
+
+        def hook_fn(module: nn.Module, input: Any, output: Any) -> None:
+            experts: Any = module
+            hidden_states, top_k_index = input[0], input[1]
+            n_experts = int(experts.gate_up_proj.shape[0])
+            d_ff = int(experts.down_proj.shape[-1])
+            n_tokens = hidden_states.shape[0]
+            acts = torch.zeros(
+                n_tokens, n_experts, d_ff, dtype=self.dtype, device=hidden_states.device
+            )
+            for expert_idx in torch.unique(top_k_index).tolist():
+                if expert_idx >= n_experts:
+                    continue
+                token_idx = (
+                    (top_k_index == expert_idx).any(dim=-1).nonzero().squeeze(-1)
+                )
+                gate_up = torch.nn.functional.linear(
+                    hidden_states[token_idx], experts.gate_up_proj[expert_idx]
+                )
+                acts[token_idx, expert_idx] = experts._apply_gate(gate_up).to(
+                    self.dtype
+                )
+            batch, seq = self._batch_shape
+            activation_dict[hook_info.transformer_lens_name] = acts.view(
+                batch, seq, n_experts * d_ff
+            )
+
+        return hook_fn
+
+    def _register_stop_hook(
+        self, counters: Optional[List[PassCounter]] = None
+    ) -> torch.utils.hooks.RemovableHandle:
         """Register a hook to stop the forward pass after the target layer."""
         # Get the module after which we want to stop
-        layer_module = self._get_layer_module(self.hook_layer)
+        physical_layer, pass_index = self._physical_layer_and_pass(self.hook_layer)
+        layer_module = self._get_layer_module(physical_layer)
 
         def stop_hook(module: nn.Module, input: Any, output: Any) -> None:
             raise StopForward()
 
-        return layer_module.register_forward_hook(stop_hook)
+        if self.loop_config is None:
+            return layer_module.register_forward_hook(stop_hook)
+        counter = PassCounter()
+        if counters is not None:
+            counters.append(counter)
+        return register_pass_hook(layer_module, pass_index, stop_hook, counter)
 
     def _get_module_for_hook(self, hook_info: HookInfo) -> nn.Module:
         """Get the module to register a hook on based on hook info."""
         hook_type = hook_info.hook_type
+        physical_layer, _ = self._physical_layer_and_pass(hook_info.layer_index)
 
         if hook_type in ["hook_resid_post", "hook_resid_pre"]:
             # For residual stream hooks, we hook the entire layer
-            return self._get_layer_module(hook_info.layer_index)
+            return self._get_layer_module(physical_layer)
 
-        elif hook_type == "hook_mlp_out":
+        elif hook_type in ("hook_mlp_out", "hook_mlp_in"):
+            # hook_mlp_in captures the MLP's input (hook_info.capture_output=False),
+            # hook_mlp_out its output.
             # Hook the MLP sublayer
-            layer: Any = self._get_layer_module(hook_info.layer_index)
+            layer: Any = self._get_layer_module(physical_layer)
             if hasattr(layer, "mlp"):
                 return layer.mlp
             elif hasattr(layer, "feed_forward"):
                 return layer.feed_forward
             else:
-                raise ValueError(
-                    f"Cannot find MLP module in layer {hook_info.layer_index}"
+                raise ValueError(f"Cannot find MLP module in layer {physical_layer}")
+
+        elif hook_type == "mlp.hook_post":
+            layer: Any = self._get_layer_module(physical_layer)
+            mlp = getattr(layer, "mlp", None)
+            if mlp is None or not hasattr(mlp, "experts"):
+                raise NotImplementedError(
+                    "mlp.hook_post is only supported for mixture-of-experts MLPs "
+                    "with an `experts` submodule"
                 )
+            return mlp.experts
 
         elif hook_type == "hook_attn_out":
             # Hook the attention sublayer
-            layer: Any = self._get_layer_module(hook_info.layer_index)
+            layer: Any = self._get_layer_module(physical_layer)
             if hasattr(layer, "self_attn"):
                 return layer.self_attn
             elif hasattr(layer, "attention"):
                 return layer.attention
             else:
                 raise ValueError(
-                    f"Cannot find attention module in layer {hook_info.layer_index}"
+                    f"Cannot find attention module in layer {physical_layer}"
                 )
 
         # Any other hook type: the parser has already resolved the module path, and

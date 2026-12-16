@@ -2,11 +2,12 @@ import argparse
 import gc
 import importlib
 import json
+import math
 import os
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple, Union, cast
+from typing import Any, Dict, List, Optional, Set, Tuple, Union, cast
 
 import numpy as np
 import torch
@@ -431,14 +432,30 @@ class NeuronpediaRunner:
             torch_dtype = dtype_map.get(self.cfg.model_dtype, torch.float32)
 
             # Load model
-            hf_model: PreTrainedModel = AutoModelForCausalLM.from_pretrained(
-                model_path,
+            load_kwargs: Dict[str, Any] = dict(
                 torch_dtype=torch_dtype,
                 device_map=(
                     self.cfg.model_device if self.cfg.model_device != "cpu" else None
                 ),
                 **self.sae_from_pretrained_kwargs,
             )
+            try:
+                hf_model: PreTrainedModel = AutoModelForCausalLM.from_pretrained(
+                    model_path, **load_kwargs
+                )
+            except ValueError as e:
+                # Multimodal-only checkpoints (e.g. Inkling 2 Mini) have no
+                # AutoModelForCausalLM mapping; their text path is still a causal LM.
+                if "Unrecognized configuration class" not in str(e):
+                    raise
+                from transformers import AutoModelForImageTextToText
+
+                print(
+                    "No AutoModelForCausalLM mapping; using AutoModelForImageTextToText"
+                )
+                hf_model = AutoModelForImageTextToText.from_pretrained(
+                    model_path, **load_kwargs
+                )
 
             if self.cfg.model_device == "cpu":
                 # PreTrainedModel.to is wrapped with functools.wraps(nn.Module.to),
@@ -691,6 +708,19 @@ class NeuronpediaRunner:
 
         n_total = len(blocks)
         first_unused = self.layer + 1
+        if self.cfg.use_huggingface:
+            # Looped models: self.layer is an effective layer; every physical
+            # layer up to the end of the looped core may still run.
+            from sae_dashboard.looped_model_utils import get_loop_config
+
+            loop_config = get_loop_config(cast(Any, self.model))
+            if loop_config is not None:
+                physical, _ = loop_config.effective_to_physical(self.layer)
+                first_unused = (
+                    loop_config.core_end
+                    if loop_config.is_looped(physical)
+                    else physical + 1
+                )
         if first_unused >= n_total:
             print(
                 f"free_unused_model_layers: SAE hook layer is {self.layer} of "
@@ -791,7 +821,13 @@ class NeuronpediaRunner:
     ) -> torch.Tensor:
         all_tokens_list = []
         unique_sequences: Set[Tuple[int, ...]] = set()
-        pbar = tqdm(range(n_prompts // activations_store.store_batch_size_prompts))
+        batch_size = activations_store.store_batch_size_prompts
+        # Keep drawing batches until we have n_prompts unique rows: dropped
+        # duplicates would otherwise leave the tokens tensor short. Cap the
+        # number of batches so a tiny or highly repetitive dataset can't loop
+        # forever.
+        max_batches = 2 * math.ceil(n_prompts / batch_size) + 100
+        pbar = tqdm(range(max_batches), total=math.ceil(n_prompts / batch_size))
 
         for _ in pbar:
             batch_tokens = activations_store.get_batch_tokens()
@@ -809,6 +845,11 @@ class NeuronpediaRunner:
             if len(all_tokens_list) >= n_prompts:
                 break
 
+        if len(all_tokens_list) < n_prompts:
+            raise ValueError(
+                f"Only found {len(all_tokens_list)} unique sequences, "
+                f"needed {n_prompts}"
+            )
         all_tokens = torch.cat(all_tokens_list, dim=0)[:n_prompts]
         if self.cfg.shuffle_tokens:
             all_tokens = all_tokens[torch.randperm(all_tokens.shape[0])]

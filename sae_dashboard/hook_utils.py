@@ -219,6 +219,16 @@ def get_hf_module_path(
         # We capture the input to the layer
         return f"model.layers.{layer_index}", False, None
 
+    elif hook_type == "hook_mlp_in":
+        # Input of the MLP sublayer (after the pre-MLP norm, as in TransformerLens)
+        return f"model.layers.{layer_index}.mlp", False, None
+
+    elif hook_type == "mlp.hook_post":
+        # MLP hidden activations ("neurons"). For mixture-of-experts MLPs the
+        # wrapper recomputes per-expert activations from the experts module's
+        # inputs; see HuggingFaceModelWrapper._moe_neuron_hook.
+        return f"model.layers.{layer_index}.mlp.experts", True, None
+
     elif hook_type == "hook_mlp_out":
         # Output of the MLP sublayer
         # In most HuggingFace models, this is model.layers.{layer}.mlp
@@ -246,7 +256,7 @@ def get_hf_module_path(
     else:
         raise NotImplementedError(
             f"Hook type '{hook_type}' is not yet supported for HuggingFace models. "
-            f"Supported types: hook_resid_post, hook_resid_pre, hook_mlp_out, hook_attn_out"
+            f"Supported types: hook_resid_post, hook_resid_pre, hook_mlp_in, hook_mlp_out, hook_attn_out"
         )
 
 
