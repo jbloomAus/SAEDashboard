@@ -73,8 +73,9 @@ def test_decoded_vocab_matches_tokenizer_decode():
 def test_dashboard_decode_fn_shows_real_text(model_id: str, text: str, expected: str):
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     (token_id,) = tokenizer.encode(text, add_special_tokens=False)
-    decode = get_decode_html_safe_fn(tokenizer)
-    assert decode(token_id) == expected
+    decoded = get_decode_html_safe_fn(tokenizer)(token_id)
+    assert isinstance(decoded, str)
+    assert decoded == expected
     if text != "\n":
         # the dashboard shows unprocess_str_tok(...) of this string
-        assert unprocess_str_tok(decode(token_id)) == tokenizer.decode([token_id])
+        assert unprocess_str_tok(decoded) == tokenizer.decode([token_id])

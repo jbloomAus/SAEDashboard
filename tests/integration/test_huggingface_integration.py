@@ -5,9 +5,12 @@ These tests verify that the HuggingFace model wrapper produces similar results
 to TransformerLens for SAE dashboard generation.
 """
 
+from typing import Tuple, cast
+
 import pytest
 import torch
 from sae_lens.saes import StandardSAE, StandardSAEConfig
+from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
 from sae_dashboard.huggingface_model_wrapper import (
     HFActivationConfig,
@@ -17,9 +20,11 @@ from sae_dashboard.huggingface_model_wrapper import (
 from sae_dashboard.sae_vis_data import SaeVisConfig
 from sae_dashboard.sae_vis_runner import FeatureDataGeneratorFactory
 
+ModelAndTokenizer = Tuple[PreTrainedModel, PreTrainedTokenizerBase]
+
 
 @pytest.fixture
-def small_autoencoder():
+def small_autoencoder() -> StandardSAE:
     """Create a small autoencoder for testing.
 
     Note: d_in=2 to match tiny-gpt2's n_embd dimension.
@@ -55,7 +60,7 @@ class TestHuggingFaceVsTransformerLensActivations:
     """
 
     @pytest.fixture
-    def hf_model_and_tokenizer(self):
+    def hf_model_and_tokenizer(self) -> ModelAndTokenizer:
         """Load HuggingFace model."""
         return load_huggingface_model(
             "sshleifer/tiny-gpt2",
@@ -63,7 +68,9 @@ class TestHuggingFaceVsTransformerLensActivations:
             dtype="float32",
         )
 
-    def test_hf_wrapper_activations_shape(self, hf_model_and_tokenizer):
+    def test_hf_wrapper_activations_shape(
+        self, hf_model_and_tokenizer: ModelAndTokenizer
+    ):
         """Test that HuggingFace wrapper returns correctly shaped activations."""
         model, tokenizer = hf_model_and_tokenizer
 
@@ -79,7 +86,9 @@ class TestHuggingFaceVsTransformerLensActivations:
         )
 
         # Create test tokens
-        tokens = tokenizer.encode("Hello world!", return_tensors="pt")
+        tokens = cast(
+            torch.Tensor, tokenizer.encode("Hello world!", return_tensors="pt")
+        )
         result = wrapper.forward(tokens, return_logits=False)
 
         # Check that we got the right hook point
@@ -93,7 +102,9 @@ class TestHuggingFaceVsTransformerLensActivations:
         # d_model should match the model's hidden size
         assert acts.shape[2] == model.config.n_embd
 
-    def test_hf_wrapper_activations_are_not_zeros(self, hf_model_and_tokenizer):
+    def test_hf_wrapper_activations_are_not_zeros(
+        self, hf_model_and_tokenizer: ModelAndTokenizer
+    ):
         """Verify activations are non-trivial (not all zeros)."""
         model, tokenizer = hf_model_and_tokenizer
 
@@ -108,14 +119,16 @@ class TestHuggingFaceVsTransformerLensActivations:
             dtype=torch.float32,
         )
 
-        tokens = tokenizer.encode("Test input", return_tensors="pt")
+        tokens = cast(torch.Tensor, tokenizer.encode("Test input", return_tensors="pt"))
         result = wrapper.forward(tokens, return_logits=False)
         acts = result["blocks.0.hook_resid_post"]
 
         # Activations should not be all zeros
         assert acts.abs().sum() > 0
 
-    def test_hf_wrapper_activations_deterministic(self, hf_model_and_tokenizer):
+    def test_hf_wrapper_activations_deterministic(
+        self, hf_model_and_tokenizer: ModelAndTokenizer
+    ):
         """Test that activations are deterministic given same input."""
         model, tokenizer = hf_model_and_tokenizer
 
@@ -130,7 +143,7 @@ class TestHuggingFaceVsTransformerLensActivations:
             dtype=torch.float32,
         )
 
-        tokens = tokenizer.encode("Same input", return_tensors="pt")
+        tokens = cast(torch.Tensor, tokenizer.encode("Same input", return_tensors="pt"))
 
         # Run twice
         result1 = wrapper.forward(tokens, return_logits=False)
@@ -142,7 +155,7 @@ class TestHuggingFaceVsTransformerLensActivations:
         # Should be identical
         assert torch.allclose(acts1, acts2)
 
-    def test_hf_wrapper_w_u_shape(self, hf_model_and_tokenizer):
+    def test_hf_wrapper_w_u_shape(self, hf_model_and_tokenizer: ModelAndTokenizer):
         """Test that W_U has correct shape."""
         model, tokenizer = hf_model_and_tokenizer
 
@@ -194,7 +207,7 @@ class TestFeatureDataGeneratorFactoryHuggingFace:
     """Test FeatureDataGeneratorFactory with HuggingFace models."""
 
     @pytest.fixture
-    def hf_model_and_tokenizer(self):
+    def hf_model_and_tokenizer(self) -> ModelAndTokenizer:
         """Load HuggingFace model."""
         return load_huggingface_model(
             "sshleifer/tiny-gpt2",
@@ -203,7 +216,7 @@ class TestFeatureDataGeneratorFactoryHuggingFace:
         )
 
     def test_factory_creates_generator_for_hf(
-        self, hf_model_and_tokenizer, small_autoencoder
+        self, hf_model_and_tokenizer: ModelAndTokenizer, small_autoencoder: StandardSAE
     ):
         """Test that factory creates generator for HuggingFace model."""
         model, tokenizer = hf_model_and_tokenizer
@@ -217,7 +230,9 @@ class TestFeatureDataGeneratorFactoryHuggingFace:
             minibatch_size_tokens=2,
         )
 
-        tokens = tokenizer.encode("Hello world", return_tensors="pt")
+        tokens = cast(
+            torch.Tensor, tokenizer.encode("Hello world", return_tensors="pt")
+        )
 
         # This should not raise
         generator = FeatureDataGeneratorFactory.create(
@@ -231,7 +246,7 @@ class TestFeatureDataGeneratorFactoryHuggingFace:
         assert generator is not None
 
     def test_factory_raises_without_tokenizer_for_hf(
-        self, hf_model_and_tokenizer, small_autoencoder
+        self, hf_model_and_tokenizer: ModelAndTokenizer, small_autoencoder: StandardSAE
     ):
         """Test that factory raises when tokenizer not provided for HF model."""
         model, tokenizer = hf_model_and_tokenizer
@@ -244,7 +259,7 @@ class TestFeatureDataGeneratorFactoryHuggingFace:
             dtype="float32",
         )
 
-        tokens = tokenizer.encode("Hello", return_tensors="pt")
+        tokens = cast(torch.Tensor, tokenizer.encode("Hello", return_tensors="pt"))
 
         with pytest.raises(ValueError, match="tokenizer must be provided"):
             FeatureDataGeneratorFactory.create(
@@ -256,7 +271,7 @@ class TestFeatureDataGeneratorFactoryHuggingFace:
             )
 
     def test_factory_raises_for_dfa_with_hf(
-        self, hf_model_and_tokenizer, small_autoencoder
+        self, hf_model_and_tokenizer: ModelAndTokenizer, small_autoencoder: StandardSAE
     ):
         """Test that factory raises when DFA requested with HuggingFace model."""
         model, tokenizer = hf_model_and_tokenizer
@@ -270,7 +285,7 @@ class TestFeatureDataGeneratorFactoryHuggingFace:
             dtype="float32",
         )
 
-        tokens = tokenizer.encode("Hello", return_tensors="pt")
+        tokens = cast(torch.Tensor, tokenizer.encode("Hello", return_tensors="pt"))
 
         with pytest.raises(NotImplementedError, match="DFA.*not yet supported"):
             FeatureDataGeneratorFactory.create(

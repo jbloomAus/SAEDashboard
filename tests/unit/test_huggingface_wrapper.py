@@ -2,8 +2,11 @@
 Unit tests for the HuggingFace model wrapper and hook utilities.
 """
 
+from typing import Tuple, cast
+
 import pytest
 import torch
+from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
 from sae_dashboard.hook_utils import (
     HookInfo,
@@ -16,6 +19,8 @@ from sae_dashboard.huggingface_model_wrapper import (
     HuggingFaceModelWrapper,
     load_huggingface_model,
 )
+
+ModelAndTokenizer = Tuple[PreTrainedModel, PreTrainedTokenizerBase]
 
 
 class TestParseTransformerLensHook:
@@ -136,7 +141,7 @@ class TestHuggingFaceModelWrapper:
     """Integration tests for HuggingFaceModelWrapper."""
 
     @pytest.fixture
-    def small_model_and_tokenizer(self):
+    def small_model_and_tokenizer(self) -> ModelAndTokenizer:
         """Load a small model for testing."""
         model, tokenizer = load_huggingface_model(
             "sshleifer/tiny-gpt2",
@@ -146,7 +151,9 @@ class TestHuggingFaceModelWrapper:
         return model, tokenizer
 
     @pytest.fixture
-    def wrapper(self, small_model_and_tokenizer):
+    def wrapper(
+        self, small_model_and_tokenizer: ModelAndTokenizer
+    ) -> HuggingFaceModelWrapper:
         """Create a wrapper for testing."""
         model, tokenizer = small_model_and_tokenizer
         config = HFActivationConfig(
@@ -160,25 +167,27 @@ class TestHuggingFaceModelWrapper:
             dtype=torch.float32,
         )
 
-    def test_wrapper_creation(self, wrapper):
+    def test_wrapper_creation(self, wrapper: HuggingFaceModelWrapper):
         """Test that the wrapper is created correctly."""
         assert wrapper.hook_layer == 0
         assert wrapper.primary_hook_info.hook_type == "hook_resid_post"
 
-    def test_tokenizer_property(self, wrapper):
+    def test_tokenizer_property(self, wrapper: HuggingFaceModelWrapper):
         """Test that tokenizer is accessible."""
         assert wrapper.tokenizer is not None
 
-    def test_w_u_property(self, wrapper):
+    def test_w_u_property(self, wrapper: HuggingFaceModelWrapper):
         """Test that W_U (unembedding matrix) is accessible."""
         W_U = wrapper.W_U
         assert W_U is not None
         # W_U should be (d_model, vocab_size)
         assert len(W_U.shape) == 2
 
-    def test_forward_returns_activations(self, wrapper):
+    def test_forward_returns_activations(self, wrapper: HuggingFaceModelWrapper):
         """Test that forward pass returns activations."""
-        tokens = wrapper.tokenizer.encode("Hello world", return_tensors="pt")
+        tokens = cast(
+            torch.Tensor, wrapper.tokenizer.encode("Hello world", return_tensors="pt")
+        )
         result = wrapper.forward(tokens, return_logits=False)
 
         assert isinstance(result, dict)
@@ -190,7 +199,7 @@ class TestHuggingFaceModelWrapper:
         assert activations.shape[0] == 1  # batch size
         assert activations.shape[1] == tokens.shape[1]  # seq length
 
-    def test_forward_with_batch(self, wrapper):
+    def test_forward_with_batch(self, wrapper: HuggingFaceModelWrapper):
         """Test forward pass with batched input."""
         texts = ["Hello world", "Test sentence"]
         tokens = wrapper.tokenizer(
@@ -226,9 +235,11 @@ class TestHuggingFaceModelWrapperResidPre:
             dtype=torch.float32,
         )
 
-    def test_resid_pre_returns_activations(self, wrapper):
+    def test_resid_pre_returns_activations(self, wrapper: HuggingFaceModelWrapper):
         """Test that hook_resid_pre captures input activations."""
-        tokens = wrapper.tokenizer.encode("Hello", return_tensors="pt")
+        tokens = cast(
+            torch.Tensor, wrapper.tokenizer.encode("Hello", return_tensors="pt")
+        )
         result = wrapper.forward(tokens, return_logits=False)
 
         assert "blocks.1.hook_resid_pre" in result

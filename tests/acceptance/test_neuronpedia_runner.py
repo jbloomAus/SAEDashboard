@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 from typing import Any, List, Type, TypeVar
 
 from sae_dashboard.neuronpedia.neuronpedia_dashboard import NeuronpediaDashboardBatch
@@ -109,8 +110,8 @@ def test_simple_neuronpedia_runner():
     NUM_BATCHES = 2
 
     # delete output files if present
-    os.system(f"rm -rf {NP_OUTPUT_FOLDER}")
-    os.system(f"rm -rf {ACT_CACHE_FOLDER}")
+    shutil.rmtree(NP_OUTPUT_FOLDER, ignore_errors=True)
+    shutil.rmtree(ACT_CACHE_FOLDER, ignore_errors=True)
 
     # # we make two batches of 2 features each
     cfg = NeuronpediaRunnerConfig(
@@ -168,8 +169,8 @@ def test_simple_neuronpedia_runner_different_dtypes_sae_model():
     NUM_BATCHES = 2
 
     # delete output files if present
-    os.system(f"rm -rf {NP_OUTPUT_FOLDER}")
-    os.system(f"rm -rf {ACT_CACHE_FOLDER}")
+    shutil.rmtree(NP_OUTPUT_FOLDER, ignore_errors=True)
+    shutil.rmtree(ACT_CACHE_FOLDER, ignore_errors=True)
 
     # # we make two batches of 2 features each
     cfg = NeuronpediaRunnerConfig(
@@ -237,7 +238,7 @@ def test_benchmark_neuronpedia_runner():
     SAE_PATH = "blocks.0.hook_resid_pre"
 
     # delete output files if present
-    os.system(f"rm -rf {NP_OUTPUT_FOLDER}")
+    shutil.rmtree(NP_OUTPUT_FOLDER, ignore_errors=True)
     cfg = NeuronpediaRunnerConfig(
         sae_set=SAE_SET,
         sae_path=SAE_PATH,
@@ -268,8 +269,8 @@ def test_simple_neuronpedia_runner_hook_z_sae():
     NUM_BATCHES = 2
 
     # delete output files if present
-    os.system(f"rm -rf {NP_OUTPUT_FOLDER}")
-    os.system(f"rm -rf {ACT_CACHE_FOLDER}")
+    shutil.rmtree(NP_OUTPUT_FOLDER, ignore_errors=True)
+    shutil.rmtree(ACT_CACHE_FOLDER, ignore_errors=True)
 
     # # we make two batches of 2 features each
     cfg = NeuronpediaRunnerConfig(
@@ -303,8 +304,8 @@ def test_neuronpedia_runner_prefix_suffix_it_model():
     NUM_BATCHES = 2
 
     # delete output files if present
-    os.system(f"rm -rf {NP_OUTPUT_FOLDER}")
-    os.system(f"rm -rf {ACT_CACHE_FOLDER}")
+    shutil.rmtree(NP_OUTPUT_FOLDER, ignore_errors=True)
+    shutil.rmtree(ACT_CACHE_FOLDER, ignore_errors=True)
 
     # # we make two batches of 2 features each
     cfg = NeuronpediaRunnerConfig(
@@ -350,9 +351,9 @@ def test_huggingface_neuronpedia_runner():
     NUM_BATCHES = 2
 
     # delete output files if present
-    os.system(f"rm -rf {HF_OUTPUT_FOLDER}")
-    os.system(f"rm -rf {TL_OUTPUT_FOLDER}")
-    os.system(f"rm -rf {ACT_CACHE_FOLDER}")
+    shutil.rmtree(HF_OUTPUT_FOLDER, ignore_errors=True)
+    shutil.rmtree(TL_OUTPUT_FOLDER, ignore_errors=True)
+    shutil.rmtree(ACT_CACHE_FOLDER, ignore_errors=True)
 
     # Common config settings
     common_config: dict[str, Any] = dict(
@@ -381,7 +382,7 @@ def test_huggingface_neuronpedia_runner():
     hf_runner.run()
 
     # Clear cache between runs to ensure fresh activations
-    os.system(f"rm -rf {ACT_CACHE_FOLDER}")
+    shutil.rmtree(ACT_CACHE_FOLDER, ignore_errors=True)
 
     # Run with TransformerLens backend
     print("\n=== Running with TransformerLens backend ===")

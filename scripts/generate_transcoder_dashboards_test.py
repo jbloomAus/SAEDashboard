@@ -1,5 +1,5 @@
 # %%
-import os
+import shutil
 
 from sae_dashboard.neuronpedia.neuronpedia_runner import (
     NeuronpediaRunner,
@@ -34,8 +34,8 @@ N_PROMPTS_IN_FORWARD_PASS = 128
 if __name__ == "__main__":
 
     # delete output files if present
-    os.system(f"rm -rf {NP_OUTPUT_FOLDER}")
-    os.system(f"rm -rf {ACT_CACHE_FOLDER}")
+    shutil.rmtree(NP_OUTPUT_FOLDER, ignore_errors=True)
+    shutil.rmtree(ACT_CACHE_FOLDER, ignore_errors=True)
 
     # # we make two batches of 2 features each
     cfg = NeuronpediaRunnerConfig(

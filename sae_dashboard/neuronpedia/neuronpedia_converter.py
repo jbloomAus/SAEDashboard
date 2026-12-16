@@ -59,12 +59,14 @@ class FeatureProcessor:
         OUT_OF_RANGE_TOKEN = "<|outofrange|>"
 
         # Get vocab size from the appropriate source
-        if hasattr(model, "cfg") and hasattr(model.cfg, "d_vocab"):
+        model_cfg: Any = getattr(model, "cfg", None)
+        model_config: Any = getattr(model, "config", None)
+        if model_cfg is not None and hasattr(model_cfg, "d_vocab"):
             # TransformerLens model
-            vocab_max_index = model.cfg.d_vocab - 1
-        elif hasattr(model, "config") and hasattr(model.config, "vocab_size"):
+            vocab_max_index: int = model_cfg.d_vocab - 1
+        elif model_config is not None and hasattr(model_config, "vocab_size"):
             # HuggingFace model
-            vocab_max_index = model.config.vocab_size - 1
+            vocab_max_index = model_config.vocab_size - 1
         else:
             # Fallback to vocab_dict size
             vocab_max_index = len(vocab_dict) - 1
