@@ -436,11 +436,13 @@ class SequenceData:
             neg_val = deepcopy(self.bottom_logits)
 
         # EXPERIMENT: let's just hardcode everything except feature acts to be 0's for now.
-        loss_contribution = [0.0 for _ in range(self.seq_len)]
-        pos_ids = [[] for _ in range(self.seq_len)]
-        neg_ids = [[] for _ in range(self.seq_len)]
-        pos_val = [[] for _ in range(self.seq_len)]
-        neg_val = [[] for _ in range(self.seq_len)]
+        # Prompt-centric data is computed from the prompt itself, so we keep it.
+        if not isinstance(cfg, PromptConfig):
+            loss_contribution = [0.0 for _ in range(self.seq_len)]
+            pos_ids = [[] for _ in range(self.seq_len)]
+            neg_ids = [[] for _ in range(self.seq_len)]
+            pos_val = [[] for _ in range(self.seq_len)]
+            neg_val = [[] for _ in range(self.seq_len)]
         ### END EXPERIMENT
 
         # Get values for converting into colors later

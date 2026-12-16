@@ -376,12 +376,21 @@ def get_prompt_data(
     )
     assert isinstance(tokens, torch.Tensor)
 
-    model_wrapped = TransformerLensWrapper(model, ActivationConfig(cfg.hook_point, []))  # type: ignore
+    # The logit-lens computations need the residual stream. The wrapper stops the forward pass after the SAE's layer,
+    # so `blocks.{layer}.hook_resid_post` is the latest residual stream state available.
+    layer = TransformerLensWrapper(model, ActivationConfig(cfg.hook_point, [])).hook_layer  # type: ignore
+    resid_hook_point = f"blocks.{layer}.hook_resid_post"
+    auxiliary_hook_points = (
+        [] if cfg.hook_point == resid_hook_point else [resid_hook_point]
+    )
+    model_wrapped = TransformerLensWrapper(
+        model, ActivationConfig(cfg.hook_point, auxiliary_hook_points)  # type: ignore
+    )
 
     feature_act_dir = encoder.W_enc[:, feature_idx]  # [d_in feats]
     feature_out_dir = encoder.W_dec[feature_idx]  # [feats d_in]
-    feature_resid_dir = to_resid_direction(
-        feature_out_dir, model_wrapped
+    feature_resid_dir = to_resid_direction(feature_out_dir, model_wrapped).to(
+        model.W_U.device, model.W_U.dtype
     )  # [feats d_model]
     assert (
         feature_act_dir.T.shape
@@ -390,11 +399,23 @@ def get_prompt_data(
     )
 
     # ! Define hook functions to cache all the info required for feature ablation, then run those hook fns
-    resid_post, act_post = model_wrapped(tokens, return_logits=False)
-    resid_post: Tensor = resid_post.squeeze(0)  # type: ignore
-    feat_acts = encoder.get_feature_acts_subset(act_post, feature_idx).squeeze(  # type: ignore
-        0
-    )  # [seq feats]  # type: ignore
+    activations = model_wrapped(tokens, return_logits=False)
+    dtype = model.W_U.dtype
+    resid_post: Tensor = activations[resid_hook_point].squeeze(0).to(dtype)
+    act_post = activations[cfg.hook_point]
+    feat_acts = (
+        encoder.encode(act_post.to(encoder.device, encoder.dtype))[..., feature_idx]
+        .squeeze(0)
+        .to(resid_post.device, dtype)
+    )  # [seq feats]
+
+    # `tokenizer.encode` may prepend a BOS token which `tokenizer.tokenize` doesn't include. We keep it for the forward
+    # pass, then drop that position so the data lines up with `str_toks` (and the seq positions shown in the vis).
+    n_prepended = tokens.shape[1] - len(str_toks)
+    assert n_prepended in (0, 1), f"{tokens.shape[1]=} doesn't match {len(str_toks)=}"
+    tokens = tokens[:, n_prepended:]
+    resid_post = resid_post[n_prepended:]
+    feat_acts = feat_acts[n_prepended:]
 
     # ! Use the data we've collected to make the scores_dict and update the sae_vis_data
     scores_dict = parse_prompt_data(
