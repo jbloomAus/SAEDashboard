@@ -399,7 +399,7 @@ class NeuronpediaRunner:
                 model_path = self.cfg.hf_model_path
             else:
                 # Convert TransformerLens model name to HuggingFace model name
-                assert self.model_id is not None
+                assert self.model_id is not None  # for type narrowing
                 model_path = convert_model_name_tl_to_hf(self.model_id)
                 if model_path != self.model_id:
                     print(f"Converted model name: {self.model_id} -> {model_path}")
@@ -495,7 +495,7 @@ class NeuronpediaRunner:
         This adds an equivalent method to HuggingFace models.
         """
         tokenizer = self.tokenizer
-        assert tokenizer is not None
+        assert tokenizer is not None  # for type narrowing
         model = self.model
 
         def to_tokens(
@@ -857,8 +857,11 @@ class NeuronpediaRunner:
             suffix_repeated = suffix.unsqueeze(0).repeat(tokens.shape[0], 1)
             tokens = torch.cat([tokens, suffix_repeated], dim=1)
 
-        # assert length hasn't changed
-        assert tokens.shape[1] == original_length
+        # check length hasn't changed
+        if tokens.shape[1] != original_length:
+            raise ValueError(
+                f"Token length changed: expected {original_length}, got {tokens.shape[1]}"
+            )
         return tokens
 
     def get_feature_batches(self):
@@ -911,7 +914,8 @@ class NeuronpediaRunner:
                 tokens_file,
             )
 
-        assert not has_duplicate_rows(tokens), "Duplicate rows in tokens"
+        if has_duplicate_rows(tokens):
+            raise ValueError("Duplicate rows in tokens")
 
         return tokens
 
@@ -966,7 +970,7 @@ class NeuronpediaRunner:
             )
 
         self.n_features = self.sae.cfg.d_sae
-        assert self.n_features is not None
+        assert self.n_features is not None  # for type narrowing
 
         self.target_feature_indexes = list(range(self.n_features))
 
@@ -1116,7 +1120,8 @@ class NeuronpediaRunner:
 
     def _run_neuronpedia_export(self) -> None:
         """Convert ``batch-*.json`` outputs to the Neuronpedia bulk-import layout."""
-        assert self.cfg.np_set_name is not None  # Already validated.
+        # for type narrowing: all of these were already validated before the export
+        assert self.cfg.np_set_name is not None
         assert self.cfg.neuronpedia_creator_name is not None
         assert self.cfg.neuronpedia_release_id is not None
         assert self.cfg.neuronpedia_release_title is not None
