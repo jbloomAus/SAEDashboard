@@ -13,10 +13,6 @@ python = "^3.10"
 # the default PyPI wheel covers (sm_50…sm_90). Works for every NVIDIA GPU from
 # Maxwell through Blackwell with zero extra steps after `poetry install`.
 torch = { version = "^2.7.1,<2.8.0", source = "pytorch-cu128" }
-# decode-clt depends on torchaudio with no upper bound; without this pin the
-# resolver picks a torchaudio built for a newer torch/CUDA, and transformers 5
-# imports torchaudio at load time, so every import fails (libcudart.so.13).
-torchaudio = { version = "^2.7.1,<2.8.0", source = "pytorch-cu128" }
 einops = ">=0.7.0"
 datasets = "^3.0.0"
 # transformer-lens caps numpy<2, and pyarrow 26 needs numpy>=2 at import
@@ -32,9 +28,10 @@ matplotlib = "^3.8.4"
 safetensors = "^0.4.3"
 typer = "^0.12.3"
 sae-lens = "^6.43.0"
-decode-clt = "^0.0.1"
 hf-transfer = "^0.1.9"
 orjson = "^3.11.9"
+# Needed to stream .jsonl.zst datasets (e.g. monology/pile-uncopyrighted).
+zstandard = ">=0.22.0"
 
 [tool.poetry.group.dev.dependencies]
 isort = "^5.13.2"
