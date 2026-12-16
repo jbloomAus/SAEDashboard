@@ -54,9 +54,10 @@ class FeatureDataGenerator:
             hook_name = getattr(enc_cfg, "hook_name", None) or getattr(
                 getattr(enc_cfg, "metadata", None), "hook_name", None
             )
-            assert hook_name is not None and (
-                "hook_z" in hook_name
-            ), f"DFAs are only supported for hook_z, but got {hook_name}"
+            if hook_name is None or "hook_z" not in hook_name:
+                raise ValueError(
+                    f"DFAs are only supported for hook_z, but got {hook_name}"
+                )
             self.dfa_calculator = DFACalculator(model.model, encoder)  # type: ignore
         else:
             self.dfa_calculator = None
