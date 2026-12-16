@@ -1,5 +1,28 @@
 # CHANGELOG
 
+## v1.0.0 (2026-12-16)
+
+### Breaking
+
+* feat!: remove clt-library CLT support (#76)
+
+Remove the CLTLayerWrapper and the decode-clt dependency. CLTs are still
+supported one layer at a time by loading them through SAELens as
+single-layer transcoders (use_transcoder=True), as documented in the
+README.
+
+Also drop the torchaudio pin, which only existed for decode-clt, and
+declare zstandard directly since decode-clt was what pulled it in and
+.jsonl.zst datasets need it.
+
+BREAKING CHANGE: use_clt / --use-clt and the clt_layer_idx, clt_dtype and
+clt_weights_filename config options (and their CLI flags) are removed;
+load CLTs via SAELens with use_transcoder=True instead.
+
+Closes #68
+
+Co-authored-by: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`5d672bd`](https://github.com/jbloomAus/SAEDashboard/commit/5d672bdb8f22bc3f07d177d65a51c9a05d70817b))
+
 ## v0.9.1 (2026-12-16)
 
 ### Fix
