@@ -1,5 +1,43 @@
 # CHANGELOG
 
+## v1.1.1 (2026-12-17)
+
+### Fix
+
+* fix: fold final norm into W_U for logit tables (#84)
+
+Since the TransformerLens model has been loaded with from_pretrained_no_processing
+(so SAE inputs match training), W_U no longer has ln_final&#39;s weight folded in.
+Logit tables (top/bottom logits, logit histogram, logit lens) were computed as
+direction @ raw W_U, ignoring the final norm&#39;s per-dimension scale. For GPT-2 this
+put &#34; the&#34;, &#34;,&#34; and &#34; and&#34; at the bottom of almost every feature. The HuggingFace
+backend never folded it.
+
+Add sae_dashboard/unembed.py: get_logit_unembed() folds the final norm&#39;s scale into
+W_U, centers it over d_model for LayerNorm models, and centers it over the vocab,
+matching TransformerLens&#39; fold_ln + center_unembed. The scale is read off the norm&#39;s
+outputs, so Gemma-style (1 + w) RMSNorms and already-folded models need no special
+case, and is then snapped to the norm&#39;s weight (or 1 + weight) when it matches one, so
+the fold is exact rather than carrying the norm&#39;s eps or bfloat16 rounding. Used by the SAE, prompt-centric and vector runners; the forward pass is
+unchanged.
+
+Acceptance tests:
+- Regenerate tests/acceptance/test_simple. The old snapshot dates from 2024. With
+  this fix its logits match again; the remaining differences are intended changes:
+  per-document prompts (disable_concat_sequences, Aug 2025) change the top
+  activations and activation histograms, byte-level tokens are now decoded (#75),
+  and batches gained sae_id_suffix and per-feature vector fields.
+- The bfloat16 test is checked against the float32 snapshot with reduced-precision
+  rules: top-logit tokens that tie within bfloat16 precision may swap places, and
+  activation examples are compared by their (sorted) max activations rather than
+  which of two near-equal contexts was picked.
+- test_neuronpedia_json_output read a hardcoded local path; it now generates a small
+  attention-SAE run with DFA and checks that.
+- DFA: index on the device of the cached activations (failed when they were on CPU
+  and the max-activation indices on GPU).
+
+Co-authored-by: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`1869b3e`](https://github.com/jbloomAus/SAEDashboard/commit/1869b3e996d6e85daa6b99bb2f5061117c2ac8fc))
+
 ## v1.1.0 (2026-12-17)
 
 ### Build
