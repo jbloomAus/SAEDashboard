@@ -33,6 +33,7 @@ from sae_dashboard.huggingface_model_wrapper import (
     HFActivationConfig,
     HuggingFaceModelWrapper,
 )
+from sae_dashboard.interp_engine_wrapper import InterpEngineWrapper, sae_hook_head_index
 from sae_dashboard.sae_vis_data import SaeVisConfig, SaeVisData
 from sae_dashboard.sequence_data_generator import SequenceDataGenerator
 from sae_dashboard.transformer_lens_wrapper import (
@@ -47,7 +48,7 @@ class FeatureDataGeneratorFactory:
     @staticmethod
     def create(
         cfg: SaeVisConfig,
-        model: Union[HookedSAETransformer, PreTrainedModel],
+        model: Union[HookedSAETransformer, PreTrainedModel, InterpEngineWrapper, Any],
         encoder: SAE,  # type: ignore
         tokens: Int[Tensor, "batch seq"],
         tokenizer: Optional[
@@ -58,7 +59,8 @@ class FeatureDataGeneratorFactory:
 
         Args:
             cfg: The SaeVisConfig configuration
-            model: Either a HookedSAETransformer (TransformerLens) or PreTrainedModel (HuggingFace)
+            model: A HookedSAETransformer (TransformerLens), a PreTrainedModel (HuggingFace), or
+                (cfg.use_interp_engine) an interp-engine model or InterpEngineWrapper
             encoder: The SAE encoder
             tokens: The input tokens
             tokenizer: Required when using HuggingFace models (cfg.use_huggingface=True)
@@ -66,7 +68,32 @@ class FeatureDataGeneratorFactory:
         Returns:
             FeatureDataGenerator instance configured for the model type
         """
-        if cfg.use_huggingface:
+        dfa_aux_hook_points = (
+            [
+                re.sub(r"hook_z", "hook_v", cfg.hook_point),
+                re.sub(r"hook_z", "hook_pattern", cfg.hook_point),
+            ]
+            if cfg.use_dfa
+            else []
+        )
+        if cfg.use_huggingface and cfg.use_interp_engine:
+            raise ValueError(
+                "use_huggingface and use_interp_engine are mutually exclusive"
+            )
+        if cfg.use_interp_engine:
+            activation_config = ActivationConfig(
+                primary_hook_point=cfg.hook_point,
+                auxiliary_hook_points=dfa_aux_hook_points,
+            )
+            head_index = sae_hook_head_index(encoder)
+            if isinstance(model, InterpEngineWrapper):
+                # Reuse the loaded model (and its cached W_U / projections).
+                wrapped_model = model.derive(activation_config, head_index=head_index)
+            else:
+                wrapped_model = InterpEngineWrapper(
+                    model, activation_config, head_index=head_index
+                )
+        elif cfg.use_huggingface:
             # Use HuggingFace model wrapper
             if tokenizer is None:
                 raise ValueError("tokenizer must be provided when use_huggingface=True")
@@ -92,14 +119,7 @@ class FeatureDataGeneratorFactory:
             # Use TransformerLens model wrapper
             activation_config = ActivationConfig(
                 primary_hook_point=cfg.hook_point,
-                auxiliary_hook_points=(
-                    [
-                        re.sub(r"hook_z", "hook_v", cfg.hook_point),
-                        re.sub(r"hook_z", "hook_pattern", cfg.hook_point),
-                    ]
-                    if cfg.use_dfa
-                    else []
-                ),
+                auxiliary_hook_points=dfa_aux_hook_points,
             )
             wrapped_model = TransformerLensWrapper(model, activation_config)  # type: ignore
 
@@ -120,7 +140,7 @@ class SaeVisRunner:
     def run(
         self,
         encoder: SAE,  # type: ignore
-        model: Union[HookedSAETransformer, PreTrainedModel],
+        model: Union[HookedSAETransformer, PreTrainedModel, InterpEngineWrapper, Any],
         tokens: Int[Tensor, "batch seq"],
         tokenizer: Optional[
             PreTrainedTokenizerBase
@@ -164,11 +184,15 @@ class SaeVisRunner:
 
         # Get W_U (unembedding matrix) from the appropriate source, with the final norm's scale
         # folded in so logit tables match the model's actual logits (see sae_dashboard/unembed.py)
-        if self.cfg.use_huggingface:
+        if self.cfg.use_interp_engine:
+            W_U = cast(InterpEngineWrapper, feature_data_generator.model).W_U
+        elif self.cfg.use_huggingface:
             W_U = self._get_hf_unembed_matrix(cast(PreTrainedModel, model))
         else:
             W_U = cast(HookedSAETransformer, model).W_U
-        W_U = get_logit_unembed(model, W_U)
+        W_U = get_logit_unembed(
+            feature_data_generator.model if self.cfg.use_interp_engine else model, W_U
+        )
 
         # The sequence view drops position 0. To show it, give the view one extra hidden column
         # in front. The model and the statistics use the real tokens only.
@@ -306,9 +330,17 @@ class SaeVisRunner:
                     )
                     feature_data_dict[feat].decoder_weights_data = (
                         get_decoder_weights_distribution(
-                            # DFA is TransformerLens-only (create() rejects it for HF)
+                            # DFA is TransformerLens / interp-engine only (create() rejects it
+                            # for HF); the interp-engine wrapper carries a TL-style `cfg`.
                             encoder,
-                            cast(HookedSAETransformer, model),
+                            cast(
+                                HookedSAETransformer,
+                                (
+                                    feature_data_generator.model
+                                    if self.cfg.use_interp_engine
+                                    else model
+                                ),
+                            ),
                             feat,
                         )[0]
                     )

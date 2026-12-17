@@ -15,6 +15,10 @@ from sae_dashboard.huggingface_model_wrapper import (
     HuggingFaceModelWrapper,
     to_resid_direction_hf,
 )
+from sae_dashboard.interp_engine_wrapper import (
+    InterpEngineWrapper,
+    to_resid_direction_ie,
+)
 from sae_dashboard.sae_vis_data import SaeVisConfig
 from sae_dashboard.transformer_lens_wrapper import (
     TransformerLensWrapper,
@@ -25,7 +29,9 @@ from sae_dashboard.utils_fns import MAX_QUANTILE, RollingCorrCoef
 Arr = np.ndarray
 
 # Type alias for model wrapper types
-ModelWrapperType = Union[TransformerLensWrapper, HuggingFaceModelWrapper]
+ModelWrapperType = Union[
+    TransformerLensWrapper, HuggingFaceModelWrapper, InterpEngineWrapper
+]
 
 # Model activations kept on the GPU between feature batches (see `SaeVisConfig.activation_cache_gpu_gb`), keyed by
 # the on-disk cache path they stand in for. Module-level because each feature batch builds a new generator.
@@ -59,7 +65,7 @@ class FeatureDataGenerator:
         self.encoder = encoder
         self.token_minibatches = self.batch_tokens(tokens)
 
-        # DFA is only supported for TransformerLens models
+        # DFA is supported for TransformerLens and interp-engine models
         if cfg.use_dfa:
             if isinstance(model, HuggingFaceModelWrapper):
                 raise NotImplementedError(
@@ -76,7 +82,10 @@ class FeatureDataGenerator:
                 raise ValueError(
                     f"DFAs are only supported for hook_z, but got {hook_name}"
                 )
-            self.dfa_calculator = DFACalculator(model.model, encoder)  # type: ignore
+            # The interp-engine wrapper carries the TransformerLens-style `cfg` the calculator
+            # reads (n_heads, d_head, n_key_value_heads) itself.
+            dfa_model = model if isinstance(model, InterpEngineWrapper) else model.model
+            self.dfa_calculator = DFACalculator(dfa_model, encoder)  # type: ignore
         else:
             self.dfa_calculator = None
 
@@ -121,6 +130,10 @@ class FeatureDataGenerator:
         # Use appropriate to_resid_direction function based on model wrapper type
         if isinstance(self.model, HuggingFaceModelWrapper):
             feature_resid_dir = to_resid_direction_hf(
+                feature_out_dir, self.model
+            )  # [feats d_model]
+        elif isinstance(self.model, InterpEngineWrapper):
+            feature_resid_dir = to_resid_direction_ie(
                 feature_out_dir, self.model
             )  # [feats d_model]
         else:

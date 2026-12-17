@@ -30,7 +30,7 @@ RunnerConfigType = Union[
 
 
 class NpEncoder(json.JSONEncoder):
-    def default(self, o: Any):
+    def default(self, o: Any) -> Any:
         if isinstance(o, NeuronpediaDashboardBatch):
             return o.to_dict()
         if isinstance(o, np.integer):
