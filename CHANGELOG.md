@@ -1,5 +1,60 @@
 # CHANGELOG
 
+## v1.2.0 (2026-12-17)
+
+### Feature
+
+* feat: add interp-engine as a model backend (eager and vLLM) (#83)
+
+Add sae_dashboard/interp_engine_wrapper.py, which runs dashboard generation on a model
+loaded with interp-engine, on either its eager (HF transformers) or vLLM backend.
+
+- Backend choice auto|vllm|eager, decided once before load and logged with its reason.
+  auto picks vLLM only when vLLM is installed, the device is CUDA, interp-engine&#39;s
+  selector supports the architecture, and every captured point is served on vLLM
+  (mlp_pre, mlp_pre_linear, MoE expert choice and hook_q/hook_k are eager-only).
+- TransformerLens hook names map through tlens_hook_to_point; hook_normalized (RMSNorm
+  models) and SAELens hook_head_index go through tlens_read. hook_q/hook_k resolve on
+  the eager module tree; fused-qkv models (GPT-2) refuse them. Unsupported hooks raise
+  UnsupportedHookError with the reason.
+- DFA: eager captures attn_probs and value; vLLM uses capture_attention. Per-prompt
+  requests are awaited concurrently on vLLM.
+- W_U, W_O and W_out without materializing anything large: module views on eager,
+  unembed_rows in chunks and single checkpoint tensors on vLLM.
+- Logit tables fold the final norm the same way as the TransformerLens and HuggingFace
+  backends (sae_dashboard/unembed.py): InterpEngineWrapper.final_norm_fold() takes the gain
+  from interp-engine&#39;s final_norm_fold() on both eager and vLLM (whose norm lives in the
+  worker), and get_logit_unembed() uses a model&#39;s own fold when it reports one. With an
+  interp-engine older than 1.18.0 (no final_norm_fold) eager probes arch.final_norm, and
+  vLLM warns that its logit tables are unfolded.
+- NeuronpediaRunner: model_backend (transformer_lens|huggingface|interp_engine),
+  interp_engine_backend and interp_engine_gpu_memory_utilization (default 0.5), plus
+  CLI flags. Defaults are unchanged. The resolved backend and reason are recorded in
+  run_settings.json and the activation cache directory name.
+- SaeVisConfig.use_interp_engine; the feature data generator and SaeVisRunner accept the
+  wrapper.
+- DFACalculator moves v and the attention pattern to the SAE device before use.
+- Optional extra: interp-engine (Python &gt;= 3.11).
+
+Dependencies: sae-lens ^6.57.1 and transformer-lens &gt;=3.9,&lt;4, so vLLM can share the
+environment (transformer-lens 2.x capped numpy below 2). transformer-lens 4 is not usable
+yet: it removed HookedTransformer, and with it sae-lens&#39;s HookedSAETransformer. Also
+jaxtyping &gt;=0.3, transformers &gt;=5.9, safetensors and typer opened up to &lt;1, and the pyarrow
+&lt;26 cap (only there for the numpy cap) dropped. The torch pin is unchanged.
+
+- ActivationsStore: n_batches_in_buffer is now n_sequences_in_buffer; the vector runner no
+  longer passes hook_layer, which ActivationsStore does not accept.
+- to_numpy comes from transformer_lens.utilities (transformer_lens.utils is deprecated).
+
+Tests: tests/unit/test_interp_engine_wrapper.py covers backend selection, hook mapping,
+error cases, weight orientation, and CPU parity with TransformerLens on gpt2 (activations,
+weights, DFA inputs, single heads, full SaeVisRunner output) plus Qwen2.5 hook_q/hook_k
+and hook_normalized; the eager fold against TransformerLens&#39; ln_final; and, with CUDA and
+vLLM, the vLLM backend&#39;s logit tables against TransformerLens&#39;. Interp-engine tests skip when
+the package is not installed.
+
+Co-authored-by: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`b92b8e5`](https://github.com/jbloomAus/SAEDashboard/commit/b92b8e56acba842fb287e0121b2be49c2a730a58))
+
 ## v1.1.1 (2026-12-17)
 
 ### Fix
