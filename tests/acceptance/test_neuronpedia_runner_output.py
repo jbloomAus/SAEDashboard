@@ -1,6 +1,12 @@
 import json
 import os
+import shutil
 from typing import Any, Dict
+
+from sae_dashboard.neuronpedia.neuronpedia_runner import (
+    NeuronpediaRunner,
+    NeuronpediaRunnerConfig,
+)
 
 
 def load_json_file(file_path: str) -> Dict[str, Any]:
@@ -8,9 +14,31 @@ def load_json_file(file_path: str) -> Dict[str, Any]:
         return json.load(f)
 
 
+# pytest -s tests/acceptance/test_neuronpedia_runner_output.py::test_neuronpedia_json_output
 def test_neuronpedia_json_output():
-    # Assuming the output directory is 'neuronpedia_outputs'
-    output_dir = "/Users/curttigges/Projects/SAEDashboard/neuronpedia_outputs/gpt2-small_gpt2-small-hook-z-kk_blocks.5.attn.hook_z"
+    # Generate a small attention-SAE run with DFA, then check the JSON it writes
+    np_output_folder = "neuronpedia_outputs/test_json_output"
+    shutil.rmtree(np_output_folder, ignore_errors=True)
+    shutil.rmtree("cached_activations", ignore_errors=True)
+    cfg = NeuronpediaRunnerConfig(
+        sae_set="gpt2-small-hook-z-kk",
+        sae_path="blocks.5.hook_z",
+        np_set_name="att-kk",
+        from_local_sae=False,
+        outputs_dir=np_output_folder,
+        sparsity_threshold=1,
+        n_prompts_total=1024,
+        n_features_at_a_time=2,
+        n_prompts_in_forward_pass=32,
+        start_batch=0,
+        end_batch=1,
+        use_wandb=False,
+        shuffle_tokens=False,
+        use_dfa=True,
+    )
+    runner = NeuronpediaRunner(cfg)
+    runner.run()
+    output_dir = runner.cfg.outputs_dir
 
     # Find all batch files
     batch_files = [

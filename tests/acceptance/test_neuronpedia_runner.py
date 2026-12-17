@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import shutil
@@ -14,6 +15,8 @@ from sae_dashboard.neuronpedia.neuronpedia_runner import (
 
 # depending on if device type, the results may be slightly different
 CORRECT_VALUE_TOLERANCE = 0.1
+# bfloat16 logits are ~3 significant digits, so near-equal top logits can swap places
+BFLOAT16_LOGIT_TIE_TOLERANCE = 0.02
 
 T = TypeVar("T")
 
@@ -33,24 +36,29 @@ SKIP_COMPARISON_FIELDS = {
 
 
 def compare_values_with_tolerance(
-    val1: Any, val2: Any, tolerance: float = CORRECT_VALUE_TOLERANCE, path: str = ""
+    val1: Any,
+    val2: Any,
+    tolerance: float = CORRECT_VALUE_TOLERANCE,
+    path: str = "",
+    skip_fields: frozenset[str] = frozenset(),
 ) -> List[str]:
     """
-    Recursively compare two values with tolerance for floats.
-    Returns a list of differences found.
+    Recursively compare two values with tolerance for floats, skipping
+    ``SKIP_COMPARISON_FIELDS`` and ``skip_fields``. Returns a list of differences found.
     """
     differences = []
+    skip = SKIP_COMPARISON_FIELDS | skip_fields
 
     # Skip certain fields that can vary between runs
     path_parts = path.split(".")
-    if any(field in path_parts for field in SKIP_COMPARISON_FIELDS):
+    if any(field in path_parts for field in skip):
         return differences
 
     if isinstance(val1, dict) and isinstance(val2, dict):
         all_keys = set(val1.keys()) | set(val2.keys())
         for key in all_keys:
             # Skip fields we don't want to compare
-            if key in SKIP_COMPARISON_FIELDS:
+            if key in skip:
                 continue
             if key not in val1:
                 differences.append(f"{path}.{key}: missing in first value")
@@ -59,7 +67,7 @@ def compare_values_with_tolerance(
             else:
                 differences.extend(
                     compare_values_with_tolerance(
-                        val1[key], val2[key], tolerance, f"{path}.{key}"
+                        val1[key], val2[key], tolerance, f"{path}.{key}", skip_fields
                     )
                 )
     elif isinstance(val1, list) and isinstance(val2, list):
@@ -70,7 +78,9 @@ def compare_values_with_tolerance(
         else:
             for i, (v1, v2) in enumerate(zip(val1, val2)):
                 differences.extend(
-                    compare_values_with_tolerance(v1, v2, tolerance, f"{path}[{i}]")
+                    compare_values_with_tolerance(
+                        v1, v2, tolerance, f"{path}[{i}]", skip_fields
+                    )
                 )
     elif isinstance(val1, (int, float)) and isinstance(val2, (int, float)):
         if abs(val1 - val2) > tolerance:
@@ -81,18 +91,67 @@ def compare_values_with_tolerance(
     return differences
 
 
+def accept_logit_token_ties(
+    test: dict[str, Any], correct: dict[str, Any], tie_tolerance: float
+) -> None:
+    """
+    In reduced precision, top-logit tokens whose logits round to (nearly) the same value can come
+    out in either order. Where the token at a rank differs but the logit at that rank matches
+    within ``tie_tolerance``, treat it as a tie: copy the expected token into ``test``. The
+    logit values themselves are still compared as usual.
+    """
+    for test_feature, correct_feature in zip(test["features"], correct["features"]):
+        for side in ("neg", "pos"):
+            test_strs = test_feature[f"{side}_str"]
+            correct_strs = correct_feature[f"{side}_str"]
+            test_values = test_feature[f"{side}_values"]
+            correct_values = correct_feature[f"{side}_values"]
+            if not len(test_strs) == len(correct_strs) == len(test_values):
+                continue
+            for i, (test_str, correct_str) in enumerate(zip(test_strs, correct_strs)):
+                if (
+                    test_str != correct_str
+                    and abs(test_values[i] - correct_values[i]) <= tie_tolerance
+                ):
+                    test_strs[i] = correct_str
+
+
 def compare_batches_with_tolerance(
     batch1: NeuronpediaDashboardBatch,
     batch2: NeuronpediaDashboardBatch,
     tolerance: float = CORRECT_VALUE_TOLERANCE,
+    reduced_precision: bool = False,
 ) -> List[str]:
     """
     Compare two NeuronpediaDashboardBatch objects with tolerance for numerical values.
     Returns a list of differences found.
+
+    ``reduced_precision`` is for a bfloat16 run checked against a float32 snapshot. There,
+    near-equal values can swap places: top-logit tokens tied within bfloat16 precision may come
+    in either order (see ``accept_logit_token_ties``), and which of two near-equal contexts is
+    picked as an activation example can change. So instead of the example contexts it compares
+    their activation values (each example's max, sorted).
     """
-    dict1 = batch1.to_dict() if hasattr(batch1, "to_dict") else batch1.__dict__
-    dict2 = batch2.to_dict() if hasattr(batch2, "to_dict") else batch2.__dict__
-    return compare_values_with_tolerance(dict1, dict2, tolerance, "batch")
+    dict1: Any = batch1.to_dict() if hasattr(batch1, "to_dict") else batch1.__dict__
+    dict2: Any = batch2.to_dict() if hasattr(batch2, "to_dict") else batch2.__dict__
+    if not reduced_precision:
+        return compare_values_with_tolerance(dict1, dict2, tolerance, "batch")
+
+    dict1 = copy.deepcopy(dict1)
+    accept_logit_token_ties(dict1, dict2, BFLOAT16_LOGIT_TIE_TOLERANCE)
+    differences = compare_values_with_tolerance(
+        dict1, dict2, tolerance, "batch", frozenset({"activations"})
+    )
+    for f, (feature1, feature2) in enumerate(zip(dict1["features"], dict2["features"])):
+        differences.extend(
+            compare_values_with_tolerance(
+                sorted(max(a["values"]) for a in feature1["activations"]),
+                sorted(max(a["values"]) for a in feature2["activations"]),
+                tolerance,
+                f"batch.features[{f}].activations[*].max",
+            )
+        )
+    return differences
 
 
 # pytest -s tests/acceptance/test_neuronpedia_runner.py::test_simple_neuronpedia_runner
@@ -220,7 +279,10 @@ def test_simple_neuronpedia_runner_different_dtypes_sae_model():
 
         # Use detailed comparison
         differences = compare_batches_with_tolerance(
-            test_data, correct_data, tolerance=CORRECT_VALUE_TOLERANCE
+            test_data,
+            correct_data,
+            tolerance=CORRECT_VALUE_TOLERANCE,
+            reduced_precision=True,
         )
         if differences:
             diff_msg = f"\nDifferences in batch-{i}.json:\n"

@@ -39,6 +39,7 @@ from sae_dashboard.transformer_lens_wrapper import (
     ActivationConfig,
     TransformerLensWrapper,
 )
+from sae_dashboard.unembed import get_logit_unembed
 from sae_dashboard.utils_fns import FeatureStatistics, batched_histogram_counts
 
 
@@ -161,11 +162,13 @@ class SaeVisRunner:
             self.cfg, model, encoder, tokens, tokenizer=tokenizer
         )
 
-        # Get W_U (unembedding matrix) from the appropriate source
+        # Get W_U (unembedding matrix) from the appropriate source, with the final norm's scale
+        # folded in so logit tables match the model's actual logits (see sae_dashboard/unembed.py)
         if self.cfg.use_huggingface:
             W_U = self._get_hf_unembed_matrix(cast(PreTrainedModel, model))
         else:
             W_U = cast(HookedSAETransformer, model).W_U
+        W_U = get_logit_unembed(model, W_U)
 
         # The sequence view drops position 0. To show it, give the view one extra hidden column
         # in front. The model and the statistics use the real tokens only.

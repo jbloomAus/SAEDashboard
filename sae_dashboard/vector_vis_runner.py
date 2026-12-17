@@ -46,6 +46,7 @@ from sae_dashboard.transformer_lens_wrapper import (
     ActivationConfig,
     TransformerLensWrapper,
 )
+from sae_dashboard.unembed import get_logit_unembed
 from sae_dashboard.utils_fns import FeatureStatistics, RollingCorrCoef
 from sae_dashboard.vector_data_generator import VectorDataGenerator
 from sae_dashboard.vector_vis_data import VectorVisConfig, VectorVisData
@@ -175,6 +176,9 @@ class VectorVisRunner:
         wrapped_model = vector_data_generator.model
         W_U: Tensor | None = getattr(wrapped_model, "W_U", None)
         n_vocab = W_U.shape[1] if W_U is not None else int(tokens.max().item()) + 1
+        if W_U is not None:
+            # Fold in the final norm's scale (see sae_dashboard/unembed.py)
+            W_U = get_logit_unembed(wrapped_model, W_U)
 
         sequence_data_generator = SequenceDataGenerator(
             cfg=self.cfg,
