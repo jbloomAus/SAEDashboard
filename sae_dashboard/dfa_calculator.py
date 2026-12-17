@@ -49,10 +49,12 @@ class DFACalculator:
         n_prompts, seq_len, _, n_features = per_src_pos_dfa.shape
 
         # Use advanced indexing to get per_src_dfa
-        prompt_indices = torch.arange(n_prompts)[:, None, None]
-        src_pos_indices = torch.arange(seq_len)[None, :, None]
-        feature_indices_tensor = torch.arange(n_features)[None, None, :]
-        max_value_indices_expanded = max_value_indices[:, None, :]
+        # Index on the device of the indexed tensor (activations may be cached on another device)
+        device = per_src_pos_dfa.device
+        prompt_indices = torch.arange(n_prompts, device=device)[:, None, None]
+        src_pos_indices = torch.arange(seq_len, device=device)[None, :, None]
+        feature_indices_tensor = torch.arange(n_features, device=device)[None, None, :]
+        max_value_indices_expanded = max_value_indices.to(device)[:, None, :]
 
         per_src_dfa = per_src_pos_dfa[
             prompt_indices,

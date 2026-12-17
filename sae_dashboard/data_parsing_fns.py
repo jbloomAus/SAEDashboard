@@ -14,6 +14,7 @@ from sae_dashboard.transformer_lens_wrapper import (
     TransformerLensWrapper,
     to_resid_direction,
 )
+from sae_dashboard.unembed import get_logit_unembed
 from sae_dashboard.utils_fns import RollingCorrCoef, TopK
 
 Arr = np.ndarray
@@ -455,7 +456,7 @@ def get_prompt_data(
         feat_acts=feat_acts,
         feature_resid_dir=feature_resid_dir,
         resid_post=resid_post,
-        W_U=model.W_U,
+        W_U=get_logit_unembed(model),
         feature_idx=feature_idx,
         num_top_features=num_top_features,
     )
