@@ -14,6 +14,9 @@ This codebase was originally designed to replicate Anthropic's sparse autoencode
 - Support for any SAE in the SAELens library
 - Neuronpedia integration for hosting and comprehensive neuron analysis (note: this requires a Neuronpedia account and is currently only used internally)
 - Ability to handle large datasets and models efficiently
+- Faster large runs: per-feature stats are computed for whole feature batches, with opt-in `--activation-cache-gpu-gb` (keep model activations on the GPU between feature batches) and `--corrcoef-device` (correlations on the GPU)
+- Vector and neuron dashboards: `sae_dashboard.neuronpedia.neuronpedia_vector_runner` for steering/probe vectors at any hook point, and `sae_dashboard.neuronpedia.neuronpedia_neuron_runner` for model neurons by index
+- Looped transformers (e.g. Inkling 2 Mini) and MoE expert-neuron dashboards; see [docs/inkling2-mini.md](docs/inkling2-mini.md)
 
 ## Installation
 
