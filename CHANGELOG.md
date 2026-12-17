@@ -1,5 +1,76 @@
 # CHANGELOG
 
+## v1.1.0 (2026-12-17)
+
+### Build
+
+* build: loosen torch pin to &gt;=2.7.1,&lt;3 and resolve from PyPI (#79)
+
+torch was capped at &lt;2.8 (and later locked to the cu128 index), so
+sae-dashboard could not be installed next to newer stacks such as vLLM
+on torch 2.13/2.14. Neither sae-lens nor transformer-lens caps torch.
+
+- torch = &#34;&gt;=2.7.1,&lt;3.0.0&#34;
+- drop the explicit pytorch-cu128 source: that index stops at 2.11.
+  PyPI default wheels are CUDA 13 builds (Turing through Blackwell).
+- CI: poetry install --sync, so a venv restored from an older cache
+  drops packages that are no longer dependencies (e.g. torchaudio 2.7
+  left over from decode-clt, which breaks the transformers import).
+
+Unit tests (107) pass on torch 2.11.0+cu128, 2.13.0+cu130 and
+2.15.0+cu132; flake8, black, isort and pyright are clean.
+
+Co-authored-by: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`5333706`](https://github.com/jbloomAus/SAEDashboard/commit/5333706c78b11ce5ed10da32ee8904b49e6cf002))
+
+### Feature
+
+* feat: document dashboard speedups, vector/neuron modes and looped-model support
+
+List the batched-stats speedups and GPU options, the vector and neuron runners, and looped/MoE
+support in the README features.
+
+Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`b0089f4`](https://github.com/jbloomAus/SAEDashboard/commit/b0089f4a357563c99207cb92296211ee6ea05326))
+
+### Unknown
+
+* Support looped transformers (Inkling 2 Mini) and MoE expert-neuron dashboards (#82)
+
+Hook names address a loop visit of a looped trunk, MoE experts&#39; hidden units can be
+dashboarded as neurons, and scripts/inkling2 covers SAE training, dashboards and
+checkpoint evals for Inkling 2 Mini, with notes in docs/inkling2-mini.md.
+
+Co-authored-by: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`42474fc`](https://github.com/jbloomAus/SAEDashboard/commit/42474fc645dd29813ac524f34740fc3aac23964d))
+
+* Add first-class vector and neuron dashboard modes (#81)
+
+NeuronSet encodes model neurons by index (default mlp.hook_post), VectorSet works at any hook
+point, and both run through one VectorDataGenerator/VectorVisRunner path with new
+NeuronpediaNeuronRunner and NeuronpediaVectorRunner CLIs.
+
+Co-authored-by: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`362a3bf`](https://github.com/jbloomAus/SAEDashboard/commit/362a3bf4f10f1a18d990c41c7e6f50f48fedc875))
+
+* Speed up dashboard generation with batched stats and an optional GPU activation cache (#80)
+
+Batch per-feature stats, histograms and packaging (output byte-identical), keep feature
+activations in one preallocated buffer, and add opt-in activation_cache_gpu_gb and
+corrcoef_device options. Also small hook and device fixes from #74.
+
+Co-authored-by: Daniel Dale &lt;danny.dale@gmail.com&gt;
+Co-authored-by: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`127a95b`](https://github.com/jbloomAus/SAEDashboard/commit/127a95b4fd38f6d24e614dfc474c183cf740a379))
+
+* Replace user-facing asserts with exceptions (#78)
+
+Assert statements a user can hit (input validation, config, shape and
+length checks, missing model or tokenizer, bad keys) now raise
+ValueError, TypeError, KeyError, FileNotFoundError or NotImplementedError
+with the original message kept. Asserts that only narrow types for
+pyright stay, marked &#34;# for type narrowing&#34;.
+
+Redo of #58 on current main.
+
+Co-authored-by: anthonyduong9 &lt;42191920+anthonyduong9@users.noreply.github.com&gt;
+Co-authored-by: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`d4c5847`](https://github.com/jbloomAus/SAEDashboard/commit/d4c5847119c7c4219cbe4ef5d4a75757a1c5305e))
+
 ## v1.0.1 (2026-12-16)
 
 ### Fix
