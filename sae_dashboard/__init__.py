@@ -1,4 +1,4 @@
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 # from .data_fetching_fns import *
 # from .data_storing_fns import *

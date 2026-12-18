@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## v1.3.0 (2026-12-18)
+
+### Feature
+
+* feat: support Lorsa checkpoints from Language-Model-SAEs (#85)
+
+Co-authored-by: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`8ebce79`](https://github.com/jbloomAus/SAEDashboard/commit/8ebce79c7f71bcd492dee76d0ddb94c13aa40379))
+
 ## v1.2.0 (2026-12-17)
 
 ### Feature
