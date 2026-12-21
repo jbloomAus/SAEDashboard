@@ -1,5 +1,48 @@
 # CHANGELOG
 
+## v1.4.0 (2026-12-21)
+
+### Feature
+
+* feat: default to interp-engine (eager); hook_mlp_in means resid_mid on every backend
+
+The default model backend is now interp-engine on its eager backend.
+interp-engine (&gt;=1.19.0) is a required dependency and Python &gt;=3.11 is
+needed. TransformerLens and HuggingFace stay available as overrides, and
+vLLM is an optional install. Results match TransformerLens.
+
+- Fix: blocks.N.hook_mlp_in now has its TransformerLens meaning on every
+  backend: resid_mid, the residual stream before the MLP&#39;s norm. The
+  HuggingFace and interp-engine backends used to give the MLP&#39;s input
+  after its norm under that name. That tensor is now blocks.N.mlp.hook_in.
+  On looped models, whose MLP reads a mix of earlier block states,
+  hook_mlp_in is refused with a pointer to mlp.hook_in. The looped-model
+  scripts and docs move to mlp.hook_in, the tensor they always captured.
+- On interp-engine the forward stops at the hook point (stop_early), so the
+  later layers and the LM head no longer run. Token ids stay on the model
+  device, sae_lens is told the token device, and tokenizers without a BOS
+  token use EOS as BOS.
+
+Top examples match TransformerLens on all 10 parity cases: gpt2, Qwen2.5,
+Llama-3.2-1B and Gemma-2-2B, covering residual, attention, MLP and
+transcoder hooks.
+
+Behaviour changes:
+- Python &gt;=3.11 is required.
+- interp-engine is the default backend and a required dependency.
+- blocks.N.hook_mlp_in reads resid_mid on the HuggingFace and interp-engine
+  backends. Use blocks.N.mlp.hook_in for the post-norm tensor it gave before.
+
+Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`ee7aec3`](https://github.com/jbloomAus/SAEDashboard/commit/ee7aec34e45085f64349f6dd38d7bba7b7c384e0))
+
+### Test
+
+* test: load the HF wrapper tests&#39; tiny GPT-2 from safetensors
+
+sshleifer/tiny-gpt2 ships only a legacy pytorch_model.bin, which torch 2.16 refuses to load with weights_only=True, as transformers 5.27 asks. hf-internal-testing/tiny-random-gpt2 has model.safetensors.
+
+Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`f9ce238`](https://github.com/jbloomAus/SAEDashboard/commit/f9ce2382dc90863b1c75423408b82f58fb50bb52))
+
 ## v1.3.0 (2026-12-18)
 
 ### Feature
