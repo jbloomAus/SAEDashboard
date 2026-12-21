@@ -144,7 +144,7 @@ class TestHuggingFaceModelWrapper:
     def small_model_and_tokenizer(self) -> ModelAndTokenizer:
         """Load a small model for testing."""
         model, tokenizer = load_huggingface_model(
-            "sshleifer/tiny-gpt2",
+            "hf-internal-testing/tiny-random-gpt2",
             device="cpu",
             dtype="float32",
         )
@@ -220,7 +220,7 @@ class TestHuggingFaceModelWrapperResidPre:
     def wrapper(self):
         """Create a wrapper for hook_resid_pre testing."""
         model, tokenizer = load_huggingface_model(
-            "sshleifer/tiny-gpt2",
+            "hf-internal-testing/tiny-random-gpt2",
             device="cpu",
             dtype="float32",
         )

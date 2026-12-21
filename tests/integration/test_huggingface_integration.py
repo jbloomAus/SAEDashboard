@@ -63,7 +63,7 @@ class TestHuggingFaceVsTransformerLensActivations:
     def hf_model_and_tokenizer(self) -> ModelAndTokenizer:
         """Load HuggingFace model."""
         return load_huggingface_model(
-            "sshleifer/tiny-gpt2",
+            "hf-internal-testing/tiny-random-gpt2",
             device="cpu",
             dtype="float32",
         )
@@ -210,7 +210,7 @@ class TestFeatureDataGeneratorFactoryHuggingFace:
     def hf_model_and_tokenizer(self) -> ModelAndTokenizer:
         """Load HuggingFace model."""
         return load_huggingface_model(
-            "sshleifer/tiny-gpt2",
+            "hf-internal-testing/tiny-random-gpt2",
             device="cpu",
             dtype="float32",
         )
