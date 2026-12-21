@@ -54,9 +54,13 @@ records all 48 visits (`total_num_hidden_layers`). A plain forward hook on
 `model.language_model.layers[k]` for k in 6..17 fires once per pass, so it must count calls to
 know which visit it is seeing.
 
-The first SAE's hook is `blocks.24.hook_mlp_in`, which is interp-engine `mlp_in.24`: physical
-layer 12, second pass. On HF this is the output of `layers[12].mlp_input(...)`, after the
-`mlp_message_gate` mix and before `post_attention_layernorm`.
+The first SAE's hook is `blocks.24.mlp.hook_in`, which is interp-engine `mlp_in.24`: physical
+layer 12, second pass. On HF this is the input of `layers[12].mlp`, the output of
+`post_attention_layernorm`, which normalizes the `mlp_input(...)` block-attention mix (after
+`mlp_message_gate`). It was first published as `blocks.24.hook_mlp_in`, from when SAEDashboard's
+HF backend gave that name to the MLP's input; the values are the same. `hook_mlp_in` now has its
+TransformerLens meaning everywhere (`resid_mid`, before the MLP's norm), which a looped model does
+not have: its MLP reads a mix of earlier block states, so that hook is refused.
 
 ## transformers vs vLLM
 

@@ -89,6 +89,17 @@ class UnsupportedHookError(ValueError):
     """The SAE's hook point has no interp-engine equivalent this backend can serve."""
 
 
+def _stop_early_kwargs(backend: str) -> Dict[str, Any]:
+    """``stop_early=True`` on eager (interp-engine >= 1.19).
+
+    The dashboard reads one hook point and never the logits, so the forward can end at that point:
+    the later layers and the LM head (on a 128k vocabulary, a large share of a small model's pass)
+    never run, and the captured values are the full pass's bit for bit. vLLM always runs the whole
+    step, so there it is not passed.
+    """
+    return {"stop_early": True} if backend == "eager" else {}
+
+
 def _ie() -> Any:
     """Import interp_engine, or explain how to install it."""
     try:
@@ -671,13 +682,17 @@ class InterpEngineWrapper(nn.Module):
         (the dashboard does not use them).
         """
         ie = _ie()
-        tokens = tokens.detach().cpu()
+        # Eager moves the ids to the model's device itself, and leaves ids already there alone;
+        # vLLM takes them as lists of ints.
+        tokens = tokens.detach() if self.backend == "eager" else tokens.detach().cpu()
         primary = self.primary_plan.address
         dfa_layer = self.dfa_layer
         out: Dict[str, Tensor] = {}
 
         if dfa_layer is None:
-            act = ie.capture(self.model, tokens, [primary])[primary]
+            act = ie.capture(
+                self.model, tokens, [primary], **_stop_early_kwargs(self.backend)
+            )[primary]
         elif self.backend == "eager":
             cache = ie.capture(
                 self.model,

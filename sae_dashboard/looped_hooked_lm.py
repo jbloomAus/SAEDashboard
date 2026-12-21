@@ -31,6 +31,7 @@ from sae_dashboard.hook_utils import (
     HookInfo,
     get_layer_module_path,
     get_submodule_by_path,
+    resolve_hook_module,
     transformer_lens_to_hf_hook,
 )
 from sae_dashboard.looped_model_utils import (
@@ -75,14 +76,12 @@ class LoopedHookedProxyLM(HookedProxyLM):
             layer: Any = get_submodule_by_path(
                 self.model, layer_template.format(physical)
             )
-            if info.hook_type in ("hook_resid_post", "hook_resid_pre"):
-                module = layer
-            elif info.hook_type in ("hook_mlp_in", "hook_mlp_out"):
-                module = layer.mlp
-            elif info.hook_type == "hook_attn_out":
-                module = layer.self_attn
-            else:
-                raise NotImplementedError(f"Unsupported hook type in {name!r}")
+            module = resolve_hook_module(
+                layer,
+                info.hook_type,
+                physical,
+                looped=self.loop_config is not None,
+            )
 
             hook_point = HookPoint()
             hook_point.name = name  # type: ignore

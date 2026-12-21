@@ -40,6 +40,7 @@ from sae_dashboard.interp_engine_wrapper import (
     DEFAULT_GPU_MEMORY_UTILIZATION,
     INTERP_ENGINE_BACKENDS,
     InterpEngineWrapper,
+    UnsupportedHookError,
     load_interp_engine_model,
 )
 from sae_dashboard.layout import SaeVisLayoutConfig
@@ -75,11 +76,25 @@ DEFAULT_FALLBACK_DEVICE = "cpu"
 MODEL_BACKENDS = ("transformer_lens", "huggingface", "interp_engine")
 
 
+def interp_engine_store_model(tokenizer: Any, device: str = "cpu") -> Any:
+    """The tokenizer-only model sae_lens' ActivationsStore gets on the interp-engine backend.
+
+    Tokens go to ``device``, where TransformerLens would put them (its model's device): the
+    dashboard indexes them against feature activations on that device once per feature, and on
+    another device each of those lookups is a copy.
+    """
+    return SimpleNamespace(
+        tokenizer=tokenizer,
+        to_tokens=make_to_tokens(tokenizer, lambda: device),
+        cfg=SimpleNamespace(device=device),
+    )
+
+
 def resolve_model_backend(cfg: NeuronpediaRunnerConfig) -> str:
     """The model backend a run uses: ``cfg.model_backend``, else ``huggingface`` if
-    ``cfg.use_huggingface`` (the older flag), else ``transformer_lens``."""
+    ``cfg.use_huggingface`` (the older flag), else ``interp_engine``."""
     if cfg.model_backend is None:
-        return "huggingface" if cfg.use_huggingface else "transformer_lens"
+        return "huggingface" if cfg.use_huggingface else "interp_engine"
     if cfg.model_backend not in MODEL_BACKENDS:
         raise ValueError(
             f"model_backend={cfg.model_backend!r} is not one of {MODEL_BACKENDS}."
@@ -663,33 +678,51 @@ class NeuronpediaRunner:
             )
         hook_name = str(self.hook_name)
         device = self.cfg.model_device
-        model, choice = load_interp_engine_model(
-            model_path,
-            [hook_name],
-            backend=self.cfg.interp_engine_backend,
-            device=device if device not in (None, "") else None,
-            dtype=self.cfg.model_dtype or "float32",
-            gpu_memory_utilization=self.cfg.interp_engine_gpu_memory_utilization,
-        )
-        self.cfg.interp_engine_resolved_backend = choice.backend
-        self.cfg.interp_engine_backend_reason = choice.reason
+        try:
+            model, choice = load_interp_engine_model(
+                model_path,
+                [hook_name],
+                backend=self.cfg.interp_engine_backend,
+                device=device if device not in (None, "") else None,
+                dtype=self.cfg.model_dtype or "float32",
+                gpu_memory_utilization=self.cfg.interp_engine_gpu_memory_utilization,
+            )
+            self.cfg.interp_engine_resolved_backend = choice.backend
+            self.cfg.interp_engine_backend_reason = choice.reason
 
-        self.model = InterpEngineWrapper(
-            model,
-            ActivationConfig(primary_hook_point=hook_name, auxiliary_hook_points=[]),
-            backend=choice.backend,
-            backend_reason=choice.reason,
-        )
+            self.model = InterpEngineWrapper(
+                model,
+                ActivationConfig(
+                    primary_hook_point=hook_name, auxiliary_hook_points=[]
+                ),
+                backend=choice.backend,
+                backend_reason=choice.reason,
+            )
+        except UnsupportedHookError as exc:
+            raise UnsupportedHookError(
+                f"{exc}\n\nThe interp-engine model backend cannot serve {hook_name!r} on "
+                f"{model_path}. Rerun with --model-backend transformer_lens (or huggingface)."
+            ) from exc
 
         tokenizer = model.tokenizer
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
         if tokenizer.pad_token_id is None:
             tokenizer.pad_token_id = tokenizer.eos_token_id
+        # TransformerLens gives a tokenizer without a BOS token (Qwen, for one) its EOS token as BOS,
+        # and SAELens-trained SAEs saw that token first. sae_lens' ActivationsStore only prepends
+        # BOS when the tokenizer has one.
+        if tokenizer.bos_token is None:
+            tokenizer.bos_token = tokenizer.eos_token
         self.tokenizer = tokenizer
-        # sae_lens' ActivationsStore only tokenizes through the model (to_tokens / tokenizer).
-        self.activations_store_model = SimpleNamespace(
-            tokenizer=tokenizer, to_tokens=make_to_tokens(tokenizer, lambda: "cpu")
+        # sae_lens' ActivationsStore only tokenizes through the model (to_tokens / tokenizer), and
+        # asks it which device tokens go to: through ``cfg.device`` here, since the stand-in has no
+        # parameters (sae_lens >= 6.57 falls back to ``next(model.parameters())`` otherwise).
+        token_device = self.cfg.model_device or (
+            "cuda" if torch.cuda.is_available() else "cpu"
+        )
+        self.activations_store_model = interp_engine_store_model(
+            tokenizer, str(token_device)
         )
 
     def _add_to_tokens_method(self):
@@ -1520,18 +1553,19 @@ def main():
         choices=MODEL_BACKENDS,
         default=None,
         help=(
-            "How to run the model: 'transformer_lens' (default), 'huggingface' (same as "
-            "--huggingface), or 'interp_engine' (interp-engine, on its vLLM or eager backend; "
-            "needs the interp-engine extra)."
+            "How to run the model: 'interp_engine' (the default; see --interp-engine-backend), "
+            "'transformer_lens', or 'huggingface' (same as --huggingface)."
         ),
     )
     parser.add_argument(
         "--interp-engine-backend",
         choices=INTERP_ENGINE_BACKENDS,
-        default="auto",
+        default="eager",
         help=(
-            "With --model-backend interp_engine: 'auto' (vLLM if it is installed, supports the "
-            "architecture and serves the SAE's hook point, else eager), 'vllm' or 'eager'."
+            "With --model-backend interp_engine: 'eager' (the default: HF transformers under "
+            "interp-engine's hooks), 'vllm' (needs `pip install 'interp-engine[vllm]'`), or "
+            "'auto' (vLLM if it is installed, supports the architecture and serves the SAE's hook "
+            "point, else eager)."
         ),
     )
     parser.add_argument(

@@ -20,7 +20,7 @@ from sae_dashboard.looped_model_utils import get_loop_config
 p = argparse.ArgumentParser()
 p.add_argument("--batch", type=int, default=8)
 p.add_argument("--ctx", type=int, default=256)
-p.add_argument("--hook", default="blocks.24.hook_mlp_in")
+p.add_argument("--hook", default="blocks.24.mlp.hook_in")
 p.add_argument("--iters", type=int, default=3)
 args = p.parse_args()
 

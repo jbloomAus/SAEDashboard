@@ -7,7 +7,7 @@ activation and before ``down_proj``: index ``e * d_ff + u``. Its activation is
 exactly what the model computes for tokens routed to expert ``e`` (not scaled by
 the routing weight), and 0 for tokens the router didn't send to ``e``.
 
-The encoder reads the MoE block's input (``blocks.N.hook_mlp_in``, N an effective
+The encoder reads the MoE block's input (``blocks.N.mlp.hook_in``, N an effective
 layer for looped models), re-runs the router, and computes only the experts that
 the requested neurons belong to. Because the dashboard runner caches the hook
 activations on disk, each feature batch costs one cheap expert matmul instead of a

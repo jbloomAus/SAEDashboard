@@ -2,7 +2,7 @@
 Train a Matryoshka BatchTopK SAE on Inkling 2 Mini with stock SAELens, using
 LoopedHookedProxyLM so hook names can address a specific pass of a looped layer.
 
-    python train_sae.py --hook blocks.24.hook_mlp_in --tokens 2_000_000 --out /workspace/sae_smoke
+    python train_sae.py --hook blocks.24.mlp.hook_in --tokens 2_000_000 --out /workspace/sae_smoke
 """
 
 import argparse
@@ -19,7 +19,7 @@ from sae_lens.saes.matryoshka_batchtopk_sae import MatryoshkaBatchTopKTrainingSA
 from sae_dashboard.looped_hooked_lm import LoopedHookedProxyLM
 
 p = argparse.ArgumentParser()
-p.add_argument("--hook", default="blocks.24.hook_mlp_in")
+p.add_argument("--hook", default="blocks.24.mlp.hook_in")
 p.add_argument("--tokens", type=int, default=200_000_000)
 p.add_argument("--d_sae", type=int, default=32768)
 p.add_argument("--k", type=int, default=64)

@@ -25,6 +25,37 @@ Install SAEDashboard using pip:
 pip install sae-dashboard
 ```
 
+Python 3.11 to 3.13. For interp-engine's vLLM backend, also run:
+
+```
+pip install 'interp-engine[vllm]'
+```
+
+
+## Model backends
+
+The Neuronpedia runner (`neuronpedia-runner`) runs the model with one of three backends:
+
+- `--model-backend interp_engine` (the default) runs it with
+  [interp-engine](https://pypi.org/project/interp-engine/). Its backend is picked with
+  `--interp-engine-backend`:
+  - `eager` (the default): HF transformers under interp-engine's hooks. It gives the same numbers
+    on every machine and supports every hook interp-engine can map.
+  - `vllm`: interp-engine's vLLM backend, the fast choice for large models or small GPUs. Install
+    it with `pip install 'interp-engine[vllm]'` (Linux/CUDA). Its numbers follow vLLM's kernels,
+    so they can differ from eager's.
+  - `auto`: vLLM when it is installed and can serve the hook, else eager.
+- `--model-backend transformer_lens`: TransformerLens' `HookedTransformer`, the default before
+  2.0.
+- `--model-backend huggingface` (or `--huggingface`): HF transformers with SAEDashboard's own
+  hooks, for models neither of the others supports.
+
+If interp-engine cannot serve an SAE's hook point, the run stops up front and says to use
+`transformer_lens` or `huggingface`.
+
+Hook names follow TransformerLens on every backend. In particular `blocks.N.hook_mlp_in` is
+`resid_mid`, the residual stream before the MLP's norm, and `blocks.N.mlp.hook_in` is the MLP's own
+input, after that norm.
 
 ## Quick Start
 

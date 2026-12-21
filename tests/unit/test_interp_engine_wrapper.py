@@ -152,15 +152,18 @@ def _runner_cfg(**kwargs: Any) -> NeuronpediaRunnerConfig:
     return NeuronpediaRunnerConfig(sae_set="s", sae_path="p", outputs_dir="o", **kwargs)
 
 
-def test_runner_backend_defaults_unchanged():
-    assert resolve_model_backend(_runner_cfg()) == "transformer_lens"
+def test_runner_backend_defaults():
+    assert resolve_model_backend(_runner_cfg()) == "interp_engine"
+    assert _runner_cfg().interp_engine_backend == "eager"
     assert resolve_model_backend(_runner_cfg(use_huggingface=True)) == "huggingface"
+    cfg = _runner_cfg(model_backend="transformer_lens")
+    assert resolve_model_backend(cfg) == "transformer_lens"
 
 
 def test_runner_backend_interp_engine():
     cfg = _runner_cfg(model_backend="interp_engine")
     assert resolve_model_backend(cfg) == "interp_engine"
-    assert cfg.interp_engine_backend == "auto"
+    assert cfg.interp_engine_backend == "eager"
     assert cfg.interp_engine_gpu_memory_utilization == 0.5
 
 
@@ -271,6 +274,7 @@ def _sandwich(flag: bool) -> Any:
         ("blocks.2.mlp.hook_post", "mlp_act", 2),
         ("blocks.2.mlp.hook_pre", "mlp_pre", 2),
         ("blocks.2.hook_mlp_in", "resid_mid", 2),
+        ("blocks.2.mlp.hook_in", "mlp_in", 2),
         ("blocks.4.mlp.hook_out", "mlp_out", 4),
         # no module tree (vLLM, or no model): the residual contribution, which interp-engine
         # aliases to the raw output where there is no post-sublayer norm
@@ -744,3 +748,34 @@ def test_sae_vis_runner_vllm_logit_tables_match_transformer_lens(
     finally:
         ie.sync_model(model).runner.run(model.shutdown(), what="shutdown()")
     _assert_same_logit_tables(got, _logit_tables(tl, use_ie=False))
+
+
+def test_eager_wrapper_stops_after_the_hook_point(
+    gpt2_pair: tuple[Any, Any], gpt2_tokens: torch.Tensor
+):
+    """Only the hook point is read, so the forward ends there: the later blocks and the LM head
+    never run, and the activations are the full pass's bit for bit."""
+    ie = pytest.importorskip("interp_engine")
+    _, ie_model = gpt2_pair
+    hook = "blocks.2.hook_resid_post"
+    hf = ie_model.hf_model
+    calls = {"later": 0, "head": 0}
+    handles = [
+        block.register_forward_hook(
+            lambda *_: calls.__setitem__("later", calls["later"] + 1)
+        )
+        for block in hf.transformer.h[3:]
+    ]
+    handles.append(
+        hf.lm_head.register_forward_hook(
+            lambda *_: calls.__setitem__("head", calls["head"] + 1)
+        )
+    )
+    try:
+        got = iew.InterpEngineWrapper(ie_model, _acfg(hook))(gpt2_tokens)[hook]
+    finally:
+        for handle in handles:
+            handle.remove()
+    assert calls == {"later": 0, "head": 0}
+    full = ie.capture(ie_model, gpt2_tokens, [("resid_post", 2)])[("resid_post", 2)]
+    assert torch.equal(got, full.to(got.dtype))

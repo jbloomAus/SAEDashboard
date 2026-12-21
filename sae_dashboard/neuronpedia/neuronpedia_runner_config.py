@@ -105,11 +105,13 @@ class NeuronpediaRunnerConfig:
     # HuggingFace mode - use HuggingFace Transformers directly instead of TransformerLens
     use_huggingface: bool = False
 
-    # Model backend: "transformer_lens", "huggingface" or "interp_engine". None means
-    # "huggingface" if use_huggingface is set, else "transformer_lens".
+    # Model backend: "interp_engine", "transformer_lens" or "huggingface". None means
+    # "huggingface" if use_huggingface is set, else "interp_engine".
     model_backend: Optional[str] = None
-    # interp-engine only: "auto" (vLLM when it can serve the run, else eager), "vllm" or "eager".
-    interp_engine_backend: str = "auto"
+    # interp-engine only: "eager" (the default: HF transformers under interp-engine's hooks, the
+    # same numbers on every machine), "vllm", or "auto" (vLLM when it is installed and can serve
+    # the run, else eager).
+    interp_engine_backend: str = "eager"
     # interp-engine vLLM only: the fraction of GPU memory vLLM preallocates. Leave room for the SAE.
     interp_engine_gpu_memory_utilization: float = 0.5
     # Set by the runner when the model loads: the interp-engine backend actually used, and why.

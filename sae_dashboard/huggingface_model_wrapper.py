@@ -26,6 +26,7 @@ from sae_dashboard.hook_utils import (
     detect_model_architecture,
     get_layer_module_path,
     get_submodule_by_path,
+    resolve_hook_module,
     transformer_lens_to_hf_hook,
 )
 from sae_dashboard.looped_model_utils import (
@@ -51,6 +52,19 @@ class HFActivationConfig:
         str  # TransformerLens-style hook name, e.g., "blocks.5.hook_resid_post"
     )
     auxiliary_hook_points: List[str]  # Additional hook points to capture
+
+
+# Block-level hooks whose module ``resolve_hook_module`` finds (see its docstring).
+_BLOCK_HOOK_TYPES = frozenset(
+    {
+        "hook_resid_post",
+        "hook_resid_pre",
+        "hook_mlp_in",
+        "mlp.hook_in",
+        "hook_mlp_out",
+        "hook_attn_out",
+    }
+)
 
 
 class StopForward(Exception):
@@ -346,21 +360,13 @@ class HuggingFaceModelWrapper(nn.Module):
         hook_type = hook_info.hook_type
         physical_layer, _ = self._physical_layer_and_pass(hook_info.layer_index)
 
-        if hook_type in ["hook_resid_post", "hook_resid_pre"]:
-            # For residual stream hooks, we hook the entire layer
-            return self._get_layer_module(physical_layer)
-
-        elif hook_type in ("hook_mlp_out", "hook_mlp_in"):
-            # hook_mlp_in captures the MLP's input (hook_info.capture_output=False),
-            # hook_mlp_out its output.
-            # Hook the MLP sublayer
-            layer: Any = self._get_layer_module(physical_layer)
-            if hasattr(layer, "mlp"):
-                return layer.mlp
-            elif hasattr(layer, "feed_forward"):
-                return layer.feed_forward
-            else:
-                raise ValueError(f"Cannot find MLP module in layer {physical_layer}")
+        if hook_type in _BLOCK_HOOK_TYPES:
+            return resolve_hook_module(
+                self._get_layer_module(physical_layer),
+                hook_type,
+                physical_layer,
+                looped=self.loop_config is not None,
+            )
 
         elif hook_type == "mlp.hook_post":
             layer: Any = self._get_layer_module(physical_layer)
@@ -371,18 +377,6 @@ class HuggingFaceModelWrapper(nn.Module):
                     "with an `experts` submodule"
                 )
             return mlp.experts
-
-        elif hook_type == "hook_attn_out":
-            # Hook the attention sublayer
-            layer: Any = self._get_layer_module(physical_layer)
-            if hasattr(layer, "self_attn"):
-                return layer.self_attn
-            elif hasattr(layer, "attention"):
-                return layer.attention
-            else:
-                raise ValueError(
-                    f"Cannot find attention module in layer {physical_layer}"
-                )
 
         # Any other hook type: the parser has already resolved the module path, and
         # ``parse_huggingface_hook`` surfaces unrecognised suffixes as a hook_type precisely so the
@@ -421,7 +415,11 @@ def to_resid_direction_hf(
     # contain the substrings ``resid`` / ``_out``.
     hook_type = model.primary_hook_info.hook_type
 
-    if "resid" in hook_type or "_out" in hook_type or "hook_mlp_in" in hook_type:
+    if (
+        "resid" in hook_type
+        or "_out" in hook_type
+        or hook_type in ("hook_mlp_in", "mlp.hook_in")
+    ):
         return direction
 
     # A hook named by MODULE PATH rather than by TransformerLens convention yields a hook_type no

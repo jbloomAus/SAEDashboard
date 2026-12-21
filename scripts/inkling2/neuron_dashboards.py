@@ -61,7 +61,7 @@ class InklingNeuronRunner(npr.NeuronpediaRunner):
             moe,
             metadata=dict(
                 model_name=MODEL_ID,
-                hook_name=f"blocks.{known.visit}.hook_mlp_in",
+                hook_name=f"blocks.{known.visit}.mlp.hook_in",
                 prepend_bos=False,
                 dataset_path=self.cfg.huggingface_dataset_path,
                 context_size=self.cfg.n_tokens_in_prompt,

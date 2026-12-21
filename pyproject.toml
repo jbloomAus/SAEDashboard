@@ -7,7 +7,7 @@ readme = "README.md"
 license = "MIT"
 
 [tool.poetry.dependencies]
-python = "^3.10"
+python = ">=3.11,<3.14"
 # Resolve torch from PyPI. Its default Linux wheels are built for CUDA 13
 # (Turing through Blackwell). No upper cap below 3.0, so this installs next to
 # newer stacks such as vLLM on torch 2.13. For pre-Turing GPUs, install a
@@ -33,10 +33,10 @@ hf-transfer = "^0.1.9"
 orjson = "^3.11.9"
 # Needed to stream .jsonl.zst datasets (e.g. monology/pile-uncopyrighted).
 zstandard = ">=0.22.0"
-# Optional model backend (`--model-backend interp_engine`): interp-engine, Python >= 3.11. Its
-# vLLM backend is one more install, `pip install 'interp-engine[vllm]'` (Linux/CUDA). That one is
-# not an extra here: Poetry extras can only select packages, not a package's own extras.
-interp-engine = { version = ">=1.18.0,<2", optional = true, python = ">=3.11,<3.14" }
+# The default model backend (`--model-backend interp_engine`, eager). Its vLLM backend is one
+# more install, `pip install 'interp-engine[vllm]'` (Linux/CUDA). That one is not an extra here:
+# Poetry extras can only select packages, not a package's own extras.
+interp-engine = ">=1.19.0,<2"
 
 [tool.poetry.group.dev.dependencies]
 isort = "^5.13.2"
@@ -51,9 +51,6 @@ flake8 = "^7.0.0"
 pytest-cov = "^5.0.0"
 black = "^24.4.2"
 pytest-memray = "^1.7.0"
-
-[tool.poetry.extras]
-interp-engine = ["interp-engine"]
 
 [tool.poetry.scripts]
 neuronpedia-runner = "sae_dashboard.neuronpedia.neuronpedia_runner:main"

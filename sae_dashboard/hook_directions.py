@@ -7,7 +7,8 @@ stream, which we then multiply by ``W_U``. How a direction at a hook maps to the
 depends on the hook:
 
 * residual-stream-like hooks (``hook_resid_pre/mid/post``, ``hook_mlp_out``, ``hook_attn_out``,
-  ``hook_mlp_in``, ``ln*.hook_normalized``): the direction is already in d_model.
+  ``hook_mlp_in``, ``mlp.hook_in``, ``ln*.hook_normalized``): the direction is already in
+  d_model.
 * ``mlp.hook_post``: through the MLP output matrix, ``direction @ W_out[layer]``.
 * ``mlp.hook_pre`` / ``mlp.hook_pre_linear``: there is no exact map (the MLP nonlinearity is in
   the way). Callers may opt in to the ``W_out`` approximation.
@@ -47,6 +48,10 @@ def hook_kind(hook_name: str) -> HookKind:
         return "mlp_pre"
     if hook_name.endswith("attn.hook_z") or last == "hook_z":
         return "attn_z"
+    if last == "hook_in" and (".mlp." in hook_name or ".attn." in hook_name):
+        return (
+            "resid"  # mlp.hook_in / attn.hook_in: the sublayer's input, after its norm
+        )
     if any(last == p or last.endswith(p) for p in _RESID_LIKE_PATTERNS):
         return "resid"
     return "other"

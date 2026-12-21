@@ -220,7 +220,14 @@ def get_hf_module_path(
         return f"model.layers.{layer_index}", False, None
 
     elif hook_type == "hook_mlp_in":
-        # Input of the MLP sublayer (after the pre-MLP norm, as in TransformerLens)
+        # TransformerLens' block-level hook_mlp_in: the residual stream entering the MLP's
+        # pre-norm (resid_mid), *not* the MLP's own input. Which module's input that is depends on
+        # the architecture; the wrappers resolve it with resolve_hook_module. This path is the
+        # common (Llama-style) one.
+        return f"model.layers.{layer_index}.post_attention_layernorm", False, None
+
+    elif hook_type == "mlp.hook_in":
+        # The MLP's own input: the pre-MLP norm's output (interp-engine's mlp_in).
         return f"model.layers.{layer_index}.mlp", False, None
 
     elif hook_type == "mlp.hook_post":
@@ -256,7 +263,9 @@ def get_hf_module_path(
     else:
         raise NotImplementedError(
             f"Hook type '{hook_type}' is not yet supported for HuggingFace models. "
-            f"Supported types: hook_resid_post, hook_resid_pre, hook_mlp_in, hook_mlp_out, hook_attn_out"
+            "Supported types: hook_resid_post, hook_resid_pre, hook_mlp_in, mlp.hook_in, "
+            "hook_mlp_out, hook_attn_out, mlp.hook_post (mixture-of-experts). For other hooks use "
+            "--model-backend transformer_lens or interp_engine."
         )
 
 
@@ -443,4 +452,70 @@ def get_layer_module_path(model: nn.Module, layer_index: int) -> str:
         f"Could not find transformer layer {layer_index} in model. "
         f"Tried patterns: {patterns}. "
         f"Model config type: {getattr(model.config, 'model_type', 'unknown')}"
+    )
+
+
+class UnservableHookError(NotImplementedError):
+    """The HuggingFace backend cannot capture this hook on this model."""
+
+
+def _mlp_module(layer: Any, layer_index: int) -> Any:
+    for name in ("mlp", "feed_forward"):
+        module = getattr(layer, name, None)
+        if module is not None:
+            return module
+    raise ValueError(f"Cannot find the MLP module in layer {layer_index}")
+
+
+def resolve_hook_module(
+    layer: Any, hook_type: str, layer_index: int, looped: bool = False
+) -> Any:
+    """The module of one decoder ``layer`` whose input or output holds a block-level hook.
+
+    The capture side (input or output) is ``HookInfo.capture_output``. Hook names follow
+    TransformerLens:
+
+    * ``hook_resid_pre`` / ``hook_resid_post``: the layer's input / output.
+    * ``hook_mlp_in``: ``resid_mid``, the residual stream entering the MLP's pre-norm. That is the
+      input of ``pre_feedforward_layernorm`` on sandwich-norm models (Gemma-2/3), the MLP's own
+      input on models without a pre-MLP norm (OLMo-2/3), and the input of
+      ``post_attention_layernorm`` / ``ln_2`` elsewhere. Refused on a looped model, whose MLP reads
+      a mix of earlier block states rather than one residual stream.
+    * ``mlp.hook_in``: the MLP's own input, after its pre-norm.
+    * ``hook_mlp_out``: the MLP's output.
+    * ``hook_attn_out``: the attention module's output.
+    """
+    if hook_type in ("hook_resid_post", "hook_resid_pre"):
+        return layer
+    if hook_type in ("hook_mlp_out", "mlp.hook_in"):
+        return _mlp_module(layer, layer_index)
+    if hook_type == "hook_mlp_in":
+        if looped:
+            raise UnservableHookError(
+                f"blocks.{layer_index}.hook_mlp_in (resid_mid, the residual stream before the MLP's "
+                "norm) does not exist on this looped model: its MLP reads a mix of earlier block "
+                f"states. Use blocks.{layer_index}.mlp.hook_in for the MLP's input (after its norm)."
+            )
+        if hasattr(layer, "pre_feedforward_layernorm"):
+            return layer.pre_feedforward_layernorm
+        if hasattr(layer, "post_feedforward_layernorm"):
+            # Norms after each sublayer and none before the MLP (OLMo-2/3): the MLP reads
+            # resid_mid directly.
+            return _mlp_module(layer, layer_index)
+        for name in ("post_attention_layernorm", "ln_2"):
+            if hasattr(layer, name):
+                return getattr(layer, name)
+        raise UnservableHookError(
+            f"Cannot find the pre-MLP norm of layer {layer_index}, whose input is hook_mlp_in "
+            f"(resid_mid). Use blocks.{layer_index}.mlp.hook_in for the MLP's input (after its "
+            "norm), or --model-backend transformer_lens / interp_engine."
+        )
+    if hook_type == "hook_attn_out":
+        for name in ("self_attn", "attention", "attn"):
+            module = getattr(layer, name, None)
+            if module is not None:
+                return module
+        raise ValueError(f"Cannot find the attention module in layer {layer_index}")
+    raise UnservableHookError(
+        f"Hook type {hook_type!r} is not supported by the HuggingFace backend."
     )
