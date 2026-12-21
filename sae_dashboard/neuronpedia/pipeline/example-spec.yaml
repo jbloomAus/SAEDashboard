@@ -1,0 +1,64 @@
+# Example run spec for: python -m sae_dashboard.neuronpedia.pipeline <command> spec.yaml
+# Commands: status, generate, autointerp, validate, upload, import, finalize, run.
+# upload, import and finalize are dry runs unless you pass --write.
+# Secrets come from the environment or a .env file next to this spec:
+#   OPENROUTER_API_KEY (explainer), OPENAI_API_KEY (embeddings),
+#   POSTGRES_URL_NON_POOLING (database, used by import and finalize).
+# S3 credentials come from your usual AWS setup (AWS_PROFILE, ~/.aws).
+
+release:
+  id: gemmascope-2-res-16k        # SourceRelease.name
+  title: Gemma Scope 2 residual 16k
+  creator_name: Google DeepMind
+  url: https://huggingface.co/google/gemma-scope-2-4b-pt
+
+model:
+  id: gemma-3-4b                  # must match the exported model id
+  display_name: Gemma 3 4B        # finalize sets these on the Model row
+  display_name_short: Gemma 3 4B
+  layers: 34                      # also picks the explainer type by depth
+  neurons_per_layer: 10240
+  inference_enabled: false
+
+sources:
+  - kind: sae                     # sae | neurons | vectors
+    set_name: gemmascope-2-res-16k
+    set_description: Residual stream, 16k
+    layers: [9, 17, 22, 29]       # or source_ids: [17-gemmascope-2-res-16k__l0_20]
+    default: true                 # finalize makes this the model's default source
+    hf_repo_id: google/gemma-scope-2-4b-pt     # sae_lens release or HF repo
+    path_template: resid_post/layer_{layer}_width_16k_l0_medium
+    # converter: gemma_3          # sae_lens loader, if it cannot infer one
+
+  # MLP neurons, made with neuron_v2 in one pass over these layers. Exported to
+  # <exports_dir>/<model>/neurons/<layer>/; upload also sends the v2 dashboards to R2
+  # (needs R2_S3_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY).
+  # - kind: neurons
+  #   set_description: MLP neurons
+  #   layers: [0, 1, 2, 3]
+  #   moe: false                    # true: MoE expert units
+  #   neuron_v2:
+  #     corpus: /data/v2corpus      # folder with docs.parquet
+  #     hf_model_id: google/gemma-3-4b-pt    # default: model.hf_repo_id
+  #     exclude_docs: /data/v2corpus/removed_docs.json
+  #     auto_class: image_text_to_text      # for multimodal checkpoints
+
+# Options passed to neuronpedia-runner as is (see NeuronpediaRunnerConfig).
+generate:
+  huggingface_dataset_path: monology/pile-uncopyrighted
+  n_prompts_total: 24576
+  n_tokens_in_prompt: 128
+  model_backend: interp_engine
+  model_dtype: bfloat16
+  # work_dir: /data/dashboard_outputs   # raw batch files; default is next to exports_dir
+
+autointerp:
+  provider: openrouter
+  explainer_model: google/gemini-2.5-flash-lite
+  # explainer_type: np_max-act-logits   # default: picked by layer depth
+  concurrency: 256
+  min_coverage: 0.98              # validate fails below this
+
+destinations:
+  exports_dir: /data/exports
+  s3: s3://neuronpedia-datasets/v1   # upload only adds files, never deletes

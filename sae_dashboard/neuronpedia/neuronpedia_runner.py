@@ -200,6 +200,39 @@ HTML_ANOMALIES = {
 }
 
 
+def model_dims_from_config(model: Any) -> Dict[str, int]:
+    """``layers``, ``dimension`` and ``neuronsPerLayer`` for the Model row, read
+    from the model's TransformerLens-style ``cfg`` (TransformerLens and the
+    interp-engine wrapper), then a Hugging Face ``config`` (the model's own, or
+    that of the model inside interp-engine's wrapper; its ``text_config`` for
+    multimodal models). Values it cannot read are left out."""
+    tl_pairs = (
+        ("layers", "n_layers"),
+        ("dimension", "d_model"),
+        ("neuronsPerLayer", "d_mlp"),
+    )
+    hf_pairs = (
+        ("layers", "num_hidden_layers"),
+        ("dimension", "hidden_size"),
+        ("neuronsPerLayer", "intermediate_size"),
+    )
+    sources: List[Tuple[Any, Tuple[Tuple[str, str], ...]]] = [
+        (getattr(model, "cfg", None), tl_pairs)
+    ]
+    for holder in (model, getattr(model, "model", None)):
+        config = getattr(holder, "config", None)
+        sources.append((getattr(config, "text_config", None) or config, hf_pairs))
+    out: Dict[str, int] = {}
+    for cfg, pairs in sources:
+        if cfg is None:
+            continue
+        for key, attr in pairs:
+            value = getattr(cfg, attr, None)
+            if key not in out and isinstance(value, int) and value > 0:
+                out[key] = value
+    return out
+
+
 def write_text_atomic(path: str, text: str) -> None:
     """Write ``text`` to ``path`` through a temporary file, so ``path`` never holds a partial write."""
     tmp_path = f"{path}.tmp-{os.getpid()}"
@@ -1066,16 +1099,16 @@ class NeuronpediaRunner:
             )
         return tokens
 
-    def get_feature_batches(self):
+    def get_feature_batches(self) -> list[list[int]]:
         # divide into batches
         feature_idx = torch.tensor(self.target_feature_indexes)
         n_subarrays = np.ceil(len(feature_idx) / self.cfg.n_features_at_a_time).astype(
             int
         )
         feature_idx = np.array_split(feature_idx, n_subarrays)
-        feature_idx = [x.tolist() for x in feature_idx]
+        batches: list[list[int]] = [x.tolist() for x in feature_idx]
 
-        return feature_idx
+        return batches
 
     def record_skipped_features(self):
         # write dead into file so we can create them as dead in Neuronpedia
@@ -1336,6 +1369,11 @@ class NeuronpediaRunner:
                 "(used as the Neuronpedia source-set ID)."
             )
 
+    def _detect_model_dims(self) -> Dict[str, int]:
+        """Layer count, residual width and MLP width of the loaded model, as
+        Model row values. Whatever cannot be read is left out."""
+        return model_dims_from_config(getattr(self, "model", None))
+
     def _run_neuronpedia_export(self) -> None:
         """Convert ``batch-*.json`` outputs to the Neuronpedia bulk-import layout."""
         # for type narrowing: all of these were already validated before the export
@@ -1377,6 +1415,10 @@ class NeuronpediaRunner:
             n_prompts_total=self.cfg.n_prompts_total,
             n_tokens_in_prompt=self.cfg.n_tokens_in_prompt,
             zero_out_bos_token=self.cfg.neuronpedia_zero_out_bos_token,
+            model_fields={
+                **self._detect_model_dims(),
+                **(self.cfg.neuronpedia_model_fields or {}),
+            },
         )
 
         print(

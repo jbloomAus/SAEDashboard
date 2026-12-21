@@ -157,6 +157,12 @@ class NeuronpediaRunnerConfig:
     # Gemma 2 that weren't trained with a BOS token.
     neuronpedia_zero_out_bos_token: bool = False
 
+    # Values for the exported Model row, by column name, for example
+    # {"displayName": "Gemma 3 4B", "layers": 34}. The runner fills in
+    # ``layers``, ``dimension`` and ``neuronsPerLayer`` from the loaded model's
+    # config; values here win over those.
+    neuronpedia_model_fields: Optional[Dict[str, Any]] = None
+
 
 @dataclass
 class NeuronpediaVectorRunnerConfig:

@@ -28,7 +28,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 import orjson
 
@@ -291,6 +291,12 @@ class NeuronpediaExportConfig:
     # If True, zero out activations on tokens matching ``BOS_TOKEN_LITERALS``.
     zero_out_bos_token: bool = False
 
+    # Values for the Model row, by column name (``layers``, ``neuronsPerLayer``,
+    # ``dimension``, ``displayName``, ``instruct``, ...). Columns left out keep
+    # their defaults: the model name as display name, ``instruct`` from an
+    # ``-it`` suffix, and 0 for the layer and neuron counts.
+    model_fields: Dict[str, Any] = field(default_factory=dict)
+
 
 # ---------------------------------------------------------------------------
 # Export entrypoint
@@ -401,22 +407,63 @@ def _maybe_write_release(
     _dump_jsonl([release], path)
 
 
+MODEL_ROW_FIELDS = (
+    "displayNameShort",
+    "displayName",
+    "tlensId",
+    "dimension",
+    "visibility",
+    "defaultSourceSetName",
+    "defaultSourceId",
+    "inferenceEnabled",
+    "instruct",
+    "layers",
+    "neuronsPerLayer",
+    "owner",
+    "website",
+)
+
+
+def model_row(
+    model_name: str,
+    creator_id: str,
+    model_fields: Dict[str, Any],
+    created_at: datetime,
+) -> "Model":
+    """A Model row: defaults from the model name, then ``model_fields`` applied."""
+    unknown = sorted(set(model_fields) - set(MODEL_ROW_FIELDS))
+    if unknown:
+        raise ValueError(
+            f"model_fields has unknown Model column(s) {unknown}; "
+            f"choose from {list(MODEL_ROW_FIELDS)}"
+        )
+    model = Model(
+        id=model_name,
+        instruct=model_name.endswith("-it"),
+        displayNameShort=model_name,
+        displayName=model_name,
+        creatorId=creator_id,
+        createdAt=created_at,
+        updatedAt=created_at,
+    )
+    for key, value in model_fields.items():
+        if value is not None:
+            setattr(model, key, value)
+    return model
+
+
+def build_model_row(cfg: NeuronpediaExportConfig, created_at: datetime) -> "Model":
+    """The Model row for the export, with ``cfg.model_fields`` applied."""
+    return model_row(cfg.model_name, cfg.creator_id, cfg.model_fields, created_at)
+
+
 def _maybe_write_model(
     cfg: NeuronpediaExportConfig, source_dir: str, created_at: datetime
 ) -> None:
     path = os.path.join(source_dir, "model.jsonl")
     if os.path.exists(path):
         return
-    model = Model(
-        id=cfg.model_name,
-        instruct=cfg.model_name.endswith("-it"),
-        displayNameShort=cfg.model_name,
-        displayName=cfg.model_name,
-        creatorId=cfg.creator_id,
-        createdAt=created_at,
-        updatedAt=created_at,
-    )
-    _dump_jsonl([model], path)
+    _dump_jsonl([build_model_row(cfg, created_at)], path)
 
 
 def _maybe_write_sourceset(

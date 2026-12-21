@@ -114,9 +114,10 @@ def _rewrite_gzip_jsonl(path: str, field: str, new_value: str) -> int:
     n_updated = 0
     n_total = 0
     try:
-        with gzip.open(path, "rb") as f_in, gzip.open(
-            tmp_path, "wb", compresslevel=_GZIP_COMPRESSLEVEL
-        ) as f_out:
+        with (
+            gzip.open(path, "rb") as f_in,
+            gzip.open(tmp_path, "wb", compresslevel=_GZIP_COMPRESSLEVEL) as f_out,
+        ):
             for line in f_in:
                 if not line.strip():
                     continue

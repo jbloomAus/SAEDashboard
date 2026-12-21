@@ -1,17 +1,20 @@
+install:
+	uv sync --extra neuronpedia
+
 format:
-	poetry run black .
-	poetry run isort .
+	uv run black .
+	uv run isort .
 
 lint:
-	poetry run flake8 .
-	poetry run black --check .
-	poetry run isort --check-only --diff .
+	uv run flake8 .
+	uv run black --check .
+	uv run isort --check-only --diff .
 
 check-type:
-	poetry run pyright .
+	uv run pyright .
 
 test:
-	poetry run pytest --cov=sae_dashboard --cov-report=term-missing tests/unit
+	uv run pytest --cov=sae_dashboard --cov-report=term-missing tests/unit
 
 check-ci:
 	make format
@@ -20,8 +23,8 @@ check-ci:
 	make test
 
 profile-memory-unit:
-	poetry run pytest --memray tests/unit
+	uv run pytest --memray tests/unit
 
 profile-speed-unit:
-	poetry run py.test tests/unit --profile-svg -k "test_SaeVisData_create_results_look_reasonable[Default]"
+	uv run pytest tests/unit --profile-svg -k "test_SaeVisData_create_results_look_reasonable[Default]"
 	open prof/combined.svg

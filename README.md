@@ -119,6 +119,50 @@ runner.run()
 
 For more options and detailed configuration, refer to the `NeuronpediaRunnerConfig` class in the code.
 
+## Releasing to Neuronpedia
+
+The release pipeline takes SAEs or model neurons all the way to Neuronpedia: dashboards,
+auto-interp explanations, the S3 (and, for neurons, R2) uploads and the database import. It is
+one YAML spec and one command. Install it with the `neuronpedia` extra:
+
+```
+pip install 'sae-dashboard[neuronpedia]'
+```
+
+Copy [`example-spec.yaml`](sae_dashboard/neuronpedia/pipeline/example-spec.yaml) and fill it in.
+It holds the release, the model, the sources (`kind: sae` or `kind: neurons`, one entry per
+source set, expanded to one source per layer) and where things go. Then:
+
+```
+python -m sae_dashboard.neuronpedia.pipeline status spec.yaml      # what is done
+python -m sae_dashboard.neuronpedia.pipeline run spec.yaml         # every stage, dry runs
+python -m sae_dashboard.neuronpedia.pipeline run spec.yaml --write # for real
+```
+
+`run` goes through these stages in order. Each can also be run on its own
+(`python -m sae_dashboard.neuronpedia.pipeline <stage> spec.yaml`), and `--sources 9,17` limits
+any command to some sources.
+
+| Stage | What it does | Writes outside the machine |
+|---|---|---|
+| `generate` | SAEs: `neuronpedia-runner`, with the options under `generate:`. Neurons: `sae_dashboard.neuron_v2` over all the set's layers. Skips sources already exported (`--force` redoes them). | no |
+| `autointerp` | Explains every live feature with the model under `autointerp:`, and embeds the explanations. Resumes where it stopped. | API calls only |
+| `validate` | Checks the files, the coverage of explanations and the Model row. `upload` and `import` need it to pass. | no |
+| `upload` | Copies each source to `destinations.s3`, adding or replacing files and never deleting. Neurons also send their v2 dashboards to R2. | with `--write` |
+| `import` | Loads the source into Postgres. Rows that are already there are left alone, so it can be rerun. | with `--write` |
+| `finalize` | Sets the Model row's fields from the spec and the default source. | with `--write` |
+
+Secrets come from the environment or a `.env` file next to the spec (or in the current
+folder), never from the spec: `OPENROUTER_API_KEY` or `OPENAI_API_KEY` for auto-interp, the
+database URL in the variable named by `destinations.db_env` (`POSTGRES_URL_NON_POOLING` by
+default), your usual AWS setup for S3, and `R2_S3_ENDPOINT`, `R2_ACCESS_KEY_ID` and
+`R2_SECRET_ACCESS_KEY` for R2.
+
+Each source folder keeps a `manifest.json` of the stages it has been through, which `status`
+reads. Explanation ids are derived from the feature and explainer, so rerunning a stage never
+duplicates rows. On a large production database, `import --no-prewarm` skips loading the
+explanation indexes into memory first (useful when they are bigger than `shared_buffers`).
+
 ## Cross-Layer Transcoders (CLTs)
 
 CLTs are visualized one layer at a time by loading each layer through SAELens as a single-layer transcoder. Use `use_transcoder=True` (`--use-transcoder` on the command line), set `sae_set` to the SAELens release of the CLT and `sae_path` to the layer's SAE id:
@@ -155,7 +199,7 @@ Refer to `SaeVisConfig` and `NeuronpediaRunnerConfig` for full lists of options.
 
 ## Contributing
 
-This project uses [Poetry](https://python-poetry.org/) for dependency management. After cloning the repo, install dependencies with `poetry lock && poetry install`.
+This project uses [uv](https://docs.astral.sh/uv/) for dependency management. After cloning the repo, install everything, including the dev tools and the Neuronpedia pipeline extras, with `uv sync --extra neuronpedia` (or `make install`). Run commands in the environment with `uv run`, for example `uv run pytest tests/unit`. After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`.
 
 We welcome contributions to SAEDashboard! Please follow these steps:
 
