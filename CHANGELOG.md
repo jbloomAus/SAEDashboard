@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## v1.6.3 (2026-12-22)
+
+### Fix
+
+* fix: reuse HTTP connections for autointerp requests
+
+The explainer client opened a new httpx.AsyncClient, and so a new
+connection and TLS handshake, for every request. Autointerp now sends
+the explainer&#39;s requests on one pooled client per run, with keep-alive,
+keeping the library&#39;s retry rule. The client is closed when the run ends.
+
+Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`fdd6675`](https://github.com/jbloomAus/SAEDashboard/commit/fdd6675fea2f438681fc6b31d6503a63c568f892))
+
 ## v1.6.2 (2026-12-22)
 
 ### Fix
