@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## v1.7.0 (2026-12-22)
+
+### Feature
+
+* feat: add an optional explanation scoring stage to the Neuronpedia pipeline
+
+The score stage rates each explanation with Jev (jev_score-1_16) within
+configurable request and token rates, and import loads the scores. It is off
+unless the spec sets scoring.enabled.
+
+Co-Authored-By: Claude Opus 5.6 &lt;noreply@anthropic.com&gt; ([`1b09224`](https://github.com/jbloomAus/SAEDashboard/commit/1b092245653d4b1f0e4c7263b8da1a30d5d1042a))
+
 ## v1.6.4 (2026-12-22)
 
 ### Fix
