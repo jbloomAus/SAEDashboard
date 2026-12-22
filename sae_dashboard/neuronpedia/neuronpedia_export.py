@@ -664,3 +664,157 @@ def derive_hook_point_from_hook_name(hook_name: str) -> str:
     See :func:`_strip_blocks_prefix` for examples.
     """
     return _strip_blocks_prefix(hook_name)
+
+
+# ---------------------------------------------------------------------------
+# Shared by the runners that can export (SAE and vector runners)
+# ---------------------------------------------------------------------------
+
+# Runner config fields the export needs, besides the batch files.
+EXPORT_REQUIRED_FIELDS = (
+    "np_set_name",
+    "neuronpedia_creator_name",
+    "neuronpedia_release_id",
+    "neuronpedia_release_title",
+    "neuronpedia_release_url",
+    "neuronpedia_source_set_description",
+    "neuronpedia_model_name",
+)
+
+# Runner config fields set by the ``--neuronpedia-*`` flags of ``add_export_args``.
+EXPORT_ARG_FIELDS = (
+    "output_neuronpedia_exports",
+    "neuronpedia_exports_dir",
+    "neuronpedia_creator_name",
+    "neuronpedia_creator_id",
+    "neuronpedia_release_id",
+    "neuronpedia_release_title",
+    "neuronpedia_release_url",
+    "neuronpedia_source_set_description",
+    "neuronpedia_model_name",
+    "neuronpedia_hf_weights_repo_id",
+    "neuronpedia_hf_weights_path",
+    "neuronpedia_zero_out_bos_token",
+)
+
+
+def missing_export_fields(cfg: Any) -> List[str]:
+    """The runner config fields an export needs that ``cfg`` leaves empty."""
+    return [name for name in EXPORT_REQUIRED_FIELDS if not getattr(cfg, name, None)]
+
+
+def default_exports_dir(outputs_dir: str) -> str:
+    """``<outputs_dir>/../neuronpedia_exports``, where exports go by default."""
+    return os.path.join(
+        os.path.dirname(outputs_dir.rstrip(os.sep)) or ".", "neuronpedia_exports"
+    )
+
+
+def add_export_args(parser: Any, *, repo_help: str, path_help: str) -> None:
+    """Add the ``--output-neuronpedia-exports`` and ``--neuronpedia-*`` flags."""
+    parser.add_argument(
+        "--output-neuronpedia-exports",
+        action="store_true",
+        help=(
+            "After generating batch-*.json files, also convert them to the "
+            "Neuronpedia bulk-import directory layout (release.jsonl, "
+            "model.jsonl, sourceset.jsonl, source.jsonl, plus gzipped "
+            "per-batch features and activations). Requires "
+            "--neuronpedia-creator-name, --neuronpedia-release-id, "
+            "--neuronpedia-release-title, --neuronpedia-release-url, "
+            "--neuronpedia-source-set-description, --neuronpedia-model-name, "
+            "and --np-set-name."
+        ),
+    )
+    parser.add_argument(
+        "--neuronpedia-exports-dir",
+        type=str,
+        default=None,
+        help=(
+            "Where to write Neuronpedia bulk-import exports. Defaults to "
+            "'<output-dir>/../neuronpedia_exports'. Files end up under "
+            "{exports-dir}/{neuronpedia-model-name}/{layer-source_set}/."
+        ),
+    )
+    parser.add_argument(
+        "--neuronpedia-creator-name",
+        type=str,
+        default=None,
+        help="Display name of the creator (e.g. your team / org name).",
+    )
+    parser.add_argument(
+        "--neuronpedia-creator-id",
+        type=str,
+        default=None,
+        help=(
+            "Neuronpedia creator ID. If omitted, falls back to the "
+            "DEFAULT_CREATOR_ID env var, then to a hardcoded default."
+        ),
+    )
+    parser.add_argument(
+        "--neuronpedia-release-id",
+        type=str,
+        default=None,
+        help=(
+            "Release ID (alphanumeric + dashes). The release is served at "
+            "https://[neuronpedia_domain]/[release_id]."
+        ),
+    )
+    parser.add_argument(
+        "--neuronpedia-release-title",
+        type=str,
+        default=None,
+        help="Human-readable release title (e.g. 'Gemma 4 SAEs').",
+    )
+    parser.add_argument(
+        "--neuronpedia-release-url",
+        type=str,
+        default=None,
+        help="URL for the release (paper / HuggingFace repo / etc).",
+    )
+    parser.add_argument(
+        "--neuronpedia-source-set-description",
+        type=str,
+        default=None,
+        help=(
+            "Human-readable source-set description shown on Neuronpedia "
+            "(e.g. 'Residual Stream - 65k')."
+        ),
+    )
+    parser.add_argument(
+        "--neuronpedia-model-name",
+        type=str,
+        default=None,
+        help=(
+            "Override the model name written to the export. Used as Model.id, "
+            "the export '{model_name}/' subdirectory, and modelId on every "
+            "feature/activation/source/sourceset row. Required with "
+            "--output-neuronpedia-exports."
+        ),
+    )
+    parser.add_argument(
+        "--neuronpedia-hf-weights-repo-id",
+        type=str,
+        default=None,
+        help=repo_help,
+    )
+    parser.add_argument(
+        "--neuronpedia-hf-weights-path",
+        type=str,
+        default=None,
+        help=path_help,
+    )
+    parser.add_argument(
+        "--neuronpedia-zero-out-bos-token",
+        action="store_true",
+        help=(
+            "Zero out activations on '<bos>' / '<|endoftext|>' tokens in the "
+            "exported activations. Useful for models like Gemma 2 that "
+            "weren't trained with a BOS token."
+        ),
+    )
+
+
+def export_args(args: Any) -> Dict[str, Any]:
+    """The runner config values of the flags ``add_export_args`` added."""
+    return {name: getattr(args, name) for name in EXPORT_ARG_FIELDS}

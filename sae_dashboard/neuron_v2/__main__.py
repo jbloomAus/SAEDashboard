@@ -1,9 +1,11 @@
-"""Command line: python -m sae_dashboard.neuron_v2 {tokens,run,merge,records,export,upload}."""
+"""Command line: python -m sae_dashboard.neuron_v2
+{corpus,tokens,run,merge,records,act-range,export,upload,verify,check-rank}."""
 
 from __future__ import annotations
 
 import argparse
 import glob
+import sys
 from typing import Any
 
 import numpy as np
@@ -135,11 +137,59 @@ def cmd_upload(args: argparse.Namespace) -> None:
     files = upload_run(args.run, args.corpus, args.corpus_model, dry_run=args.dry_run)
     for path, key in files:
         print(("would upload " if args.dry_run else "uploaded ") + f"{path} -> {key}")
+    if args.verify and not args.dry_run:
+        cmd_verify(args)
+
+
+def cmd_verify(args: argparse.Namespace) -> None:
+    from sae_dashboard.neuron_v2.upload import verify_run
+
+    if verify_run(args.run, args.corpus, args.corpus_model):
+        raise SystemExit(1)
+
+
+def cmd_act_range(args: argparse.Namespace) -> None:
+    from sae_dashboard.neuron_v2.act_range import (
+        TABLE_NAME,
+        Records,
+        build_table,
+        check_table,
+    )
+
+    records = Records(run=args.run, model=args.r2_model)
+    out = args.out or (f"{args.run}/{TABLE_NAME}" if args.run else None)
+    if out is None:
+        raise SystemExit("--out is needed with --r2-model")
+    if not args.check_only:
+        build_table(records, out, workers=args.workers)
+    if args.check and check_table(out, records, n=args.check):
+        raise SystemExit(1)
+
+
+def cmd_corpus(args: argparse.Namespace) -> None:
+    from sae_dashboard.neuron_v2.build_corpus import main as corpus_main
+
+    corpus_main(args.rest)
+
+
+def cmd_check_rank(args: argparse.Namespace) -> None:
+    from sae_dashboard.neuron_v2.check_rank import main as check_main
+
+    raise SystemExit(check_main(args.rest))
 
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="python -m sae_dashboard.neuron_v2")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser(
+        "corpus",
+        help="build the shared corpus (docs.parquet) and its token files; "
+        "the v2 corpus is in R2 already",
+        add_help=False,
+    )
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p.set_defaults(fn=cmd_corpus)
 
     p = sub.add_parser("tokens", help="tokenize CORPUS/docs.parquet for one model")
     p.add_argument("--corpus", required=True)
@@ -208,6 +258,24 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--workers", type=int, default=32)
     p.set_defaults(fn=cmd_records)
 
+    p = sub.add_parser(
+        "act-range",
+        help="the act range table for the inference server (NEURON_ACT_RANGE_PATH)",
+    )
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--run", help="read the records of this run directory")
+    g.add_argument("--r2-model", help="read the records of this model in R2")
+    p.add_argument("--out", help="default: RUN/neuron_act_range.safetensors")
+    p.add_argument("--workers", type=int, default=12)
+    p.add_argument(
+        "--check",
+        type=int,
+        default=60,
+        help="then compare with this many random records (0: no check)",
+    )
+    p.add_argument("--check-only", action="store_true", help="check an existing table")
+    p.set_defaults(fn=cmd_act_range)
+
     p = sub.add_parser("export", help="write Neuronpedia export files from the records")
     p.add_argument("--run", required=True)
     p.add_argument("--corpus", required=True)
@@ -223,9 +291,32 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--corpus", required=True)
     p.add_argument("--corpus-model")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument(
+        "--verify", action="store_true", help="then check every file's size in R2"
+    )
     p.set_defaults(fn=cmd_upload)
 
-    args = ap.parse_args(argv)
+    p = sub.add_parser("verify", help="check that a run's files are in R2")
+    p.add_argument("--run", required=True)
+    p.add_argument("--corpus", required=True)
+    p.add_argument("--corpus-model")
+    p.set_defaults(fn=cmd_verify)
+
+    p = sub.add_parser(
+        "check-rank",
+        help="check an inference server's neuron ranking against the records",
+        add_help=False,
+    )
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p.set_defaults(fn=cmd_check_rank)
+
+    # corpus and check-rank parse their own options.
+    rest = list(sys.argv[1:] if argv is None else argv)
+    if rest and rest[0] in ("corpus", "check-rank"):
+        args = argparse.Namespace(rest=rest[1:])
+        (cmd_corpus if rest[0] == "corpus" else cmd_check_rank)(args)
+        return
+    args = ap.parse_args(rest)
     args.fn(args)
 
 

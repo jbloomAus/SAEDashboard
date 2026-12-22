@@ -221,6 +221,29 @@ class NeuronpediaVectorRunnerConfig:
     suffix_str: Optional[str] = None
     ignore_positions: Optional[List[int]] = None
 
+    # Neuronpedia bulk-import export, as on NeuronpediaRunnerConfig. With
+    # ``output_neuronpedia_exports`` the runner converts its batch files to
+    # ``{neuronpedia_exports_dir}/{model}/{layer}-{np_set_name}/`` when it is done, with
+    # each vector on its feature row (for steering). ``neuronpedia_model_name``
+    # defaults to the VectorSet's model name.
+    np_set_name: Optional[str] = None
+    output_neuronpedia_exports: bool = False
+    neuronpedia_exports_dir: Optional[str] = None
+    neuronpedia_creator_name: Optional[str] = None
+    neuronpedia_creator_id: Optional[str] = None
+    neuronpedia_release_id: Optional[str] = None
+    neuronpedia_release_title: Optional[str] = None
+    neuronpedia_release_url: Optional[str] = None
+    neuronpedia_source_set_description: Optional[str] = None
+    neuronpedia_model_name: Optional[str] = None
+    # For the Source row: where the vectors came from.
+    neuronpedia_hf_weights_repo_id: Optional[str] = None
+    neuronpedia_hf_weights_path: Optional[str] = None
+    neuronpedia_zero_out_bos_token: bool = False
+    # Model row values by column name; the runner fills in layers, dimension and
+    # neuronsPerLayer from the loaded model, and these win over those.
+    neuronpedia_model_fields: Optional[Dict[str, Any]] = None
+
 
 @dataclass
 class NeuronpediaNeuronRunnerConfig:

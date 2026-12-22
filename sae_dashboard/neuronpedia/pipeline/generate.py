@@ -17,13 +17,27 @@ Per source, set in ``sources:``:
 * ``path_template``: the SAE's path inside it, with ``{layer}`` and
   ``{source_id}`` filled in, for example ``layer_{layer}/width_16k/canonical``.
 * ``converter``: the sae_lens loader name, when sae_lens cannot infer it.
+
+Vector sources (``kind: vectors``) run ``NeuronpediaVectorRunner`` instead. Per
+source:
+
+* ``hook_template``: the TransformerLens hook the vectors read, with ``{layer}``
+  filled in, for example ``blocks.{layer}.hook_resid_post``.
+* ``path_template``: the vectors file ([n_vectors, d_in] in ``.pt``,
+  ``.safetensors`` or ``.npy``), in ``hf_repo_id`` if that is set and on disk
+  if not.
+
+Keys under ``generate:`` that the vector runner also has (``n_prompts_total``,
+``huggingface_dataset_path``, ``model_dtype``, ``n_prompts_in_forward_pass`` and
+so on) are passed to it; the SAE-only ones are left out. The model is loaded by
+``model.tlens_id`` if the spec sets it, and ``model.id`` if not.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import os
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from sae_dashboard.neuronpedia.pipeline.exports import record_stage
 from sae_dashboard.neuronpedia.pipeline.spec import ReleaseSpec, SourceRef, SpecError
@@ -148,21 +162,131 @@ def runner_config(spec: ReleaseSpec, ref: SourceRef) -> Any:
     )
 
 
+# Vector runner fields the spec sets itself.
+_VECTOR_SPEC_OWNED = {
+    "outputs_dir",
+    "vector_names",
+    "model_id",
+    "layer",
+    "np_set_name",
+    "output_neuronpedia_exports",
+    "neuronpedia_exports_dir",
+    "neuronpedia_creator_name",
+    "neuronpedia_creator_id",
+    "neuronpedia_release_id",
+    "neuronpedia_release_title",
+    "neuronpedia_release_url",
+    "neuronpedia_source_set_description",
+    "neuronpedia_model_name",
+    "neuronpedia_hf_weights_repo_id",
+    "neuronpedia_hf_weights_path",
+    "neuronpedia_model_fields",
+}
+
+
+def vector_runner_config(spec: ReleaseSpec, ref: SourceRef) -> Tuple[Any, List[str]]:
+    """The ``NeuronpediaVectorRunnerConfig`` for one vector source, and the
+    ``generate:`` keys it leaves out because the vector runner has no such option."""
+    from sae_dashboard.neuronpedia.neuronpedia_runner_config import (
+        NeuronpediaVectorRunnerConfig,
+    )
+
+    info = ref.info
+    if ref.kind != "vectors":
+        raise SpecError(f"source {ref.source_id} is not a vector source")
+    if not info.hook_template or not info.path_template:
+        raise SpecError(
+            f"source set {ref.set_name!r} needs hook_template and path_template to generate"
+        )
+    if ref.layer is None:
+        raise SpecError(
+            f"vector source {ref.source_id} needs a layer to fill hook_template"
+        )
+    if not spec.release.url:
+        raise SpecError(
+            "release.url is needed to generate (it goes on the release row)"
+        )
+    fields = {f.name for f in dataclasses.fields(NeuronpediaVectorRunnerConfig)}
+    options = {k: v for k, v in spec.generate.items() if k not in _STAGE_KEYS}
+    owned = sorted(set(options) & _VECTOR_SPEC_OWNED)
+    if owned:
+        raise SpecError(
+            f"generate sets {owned}, which come from the rest of the spec; remove them"
+        )
+    skipped = sorted(set(options) - fields)
+    path = info.path_template.format(layer=ref.layer, source_id=ref.source_id)
+    cfg = NeuronpediaVectorRunnerConfig(
+        outputs_dir=os.path.join(work_dir(spec), spec.model.id, ref.source_id),
+        np_set_name=ref.set_name,
+        output_neuronpedia_exports=True,
+        neuronpedia_exports_dir=spec.destinations.exports_dir,
+        neuronpedia_creator_name=spec.release.creator_name,
+        neuronpedia_creator_id=spec.release.creator_id,
+        neuronpedia_release_id=spec.release.id,
+        neuronpedia_release_title=spec.release.title,
+        neuronpedia_release_url=spec.release.url,
+        neuronpedia_source_set_description=info.set_description or ref.set_name,
+        neuronpedia_model_name=spec.model.id,
+        neuronpedia_hf_weights_repo_id=info.hf_repo_id,
+        neuronpedia_hf_weights_path=path,
+        neuronpedia_model_fields=model_row_fields(spec),
+        **{k: v for k, v in options.items() if k in fields},
+    )
+    return cfg, skipped
+
+
+def load_vector_set(spec: ReleaseSpec, ref: SourceRef) -> Any:
+    """The VectorSet of one vector source: its file, read at its hook."""
+    from sae_dashboard.vector_set import VectorSet
+
+    info = ref.info
+    assert info.hook_template and info.path_template and ref.layer is not None
+    path = info.path_template.format(layer=ref.layer, source_id=ref.source_id)
+    if info.hf_repo_id:
+        from huggingface_hub import hf_hub_download
+
+        path = hf_hub_download(repo_id=info.hf_repo_id, filename=path)
+    return VectorSet.from_tensor_file(
+        path,
+        hook_point=info.hook_template.format(layer=ref.layer),
+        hook_layer=ref.layer,
+        model_name=spec.model.tlens_id or spec.model.id,
+    )
+
+
 def run_generate(
     spec: ReleaseSpec,
     ref: SourceRef,
     *,
     log: Callable[[str], None] = print,
-    runner_factory: Optional[Callable[[Any], Any]] = None,
+    runner_factory: Optional[Callable[..., Any]] = None,
+    vector_set_loader: Optional[Callable[[ReleaseSpec, SourceRef], Any]] = None,
 ) -> bool:
     """Generate one source's dashboards and export them."""
-    cfg = runner_config(spec, ref)
-    if runner_factory is None:
-        from sae_dashboard.neuronpedia.neuronpedia_runner import NeuronpediaRunner
+    if ref.kind == "vectors":
+        cfg, skipped = vector_runner_config(spec, ref)
+        if skipped:
+            log(f"[{ref.source_id}] not used for vector sources: {skipped}")
+        vector_set = (vector_set_loader or load_vector_set)(spec, ref)
+        if runner_factory is None:
+            from sae_dashboard.neuronpedia.neuronpedia_vector_runner import (
+                NeuronpediaVectorRunner,
+            )
 
-        runner_factory = NeuronpediaRunner
-    log(f"[{ref.source_id}] generating {cfg.sae_set} / {cfg.sae_path}")
-    runner = runner_factory(cfg)
+            runner_factory = NeuronpediaVectorRunner
+        log(
+            f"[{ref.source_id}] generating {vector_set.cfg.d_vectors} vectors "
+            f"at {vector_set.cfg.hook_name}"
+        )
+        runner = runner_factory(vector_set=vector_set, cfg=cfg)
+    else:
+        cfg = runner_config(spec, ref)
+        if runner_factory is None:
+            from sae_dashboard.neuronpedia.neuronpedia_runner import NeuronpediaRunner
+
+            runner_factory = NeuronpediaRunner
+        log(f"[{ref.source_id}] generating {cfg.sae_set} / {cfg.sae_path}")
+        runner = runner_factory(cfg)
     runner.run()
     source_dir = spec.source_dir(ref)
     if not os.path.isdir(source_dir):
@@ -189,4 +313,4 @@ def run_generate(
 
 
 def unsupported(refs: List[SourceRef]) -> List[str]:
-    return [r.source_id for r in refs if r.kind != "sae"]
+    return [r.source_id for r in refs if r.kind not in ("sae", "vectors")]

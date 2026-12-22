@@ -11,6 +11,10 @@ For dense models the output matches the original neuron-dashboards scripts array
 ## Stages
 
 ```bash
+# 0. Only once, and already done: the shared corpus text (CORPUS/docs.parquet), built from
+#    FineWeb, FineWeb-2, github-code-clean and FineMath. It is in R2; do not rebuild it.
+python -m sae_dashboard.neuron_v2 corpus --out CORPUS
+
 # 1. Tokens for a model, from the shared corpus text (CORPUS/docs.parquet).
 python -m sae_dashboard.neuron_v2 tokens --corpus CORPUS --model qwen3-8b --model-id Qwen/Qwen3-8B
 
@@ -26,12 +30,28 @@ python -m sae_dashboard.neuron_v2 merge --out RUN RUN/state_*-of-*.pt
 # 3. Per-neuron records (neurons/layer_XX.json.gz, .index.json, .idx) and meta_full.json.
 python -m sae_dashboard.neuron_v2 records --run RUN --corpus CORPUS
 
+# 3b. The act range table the inference server ranks neurons with (NEURON_ACT_RANGE_PATH):
+#     max, min and quantiles of every record, as RUN/neuron_act_range.safetensors. It is then
+#     checked against 60 random records (--check N; 0 skips). --r2-model MODEL --out TABLE
+#     builds it from a model that is already served instead.
+python -m sae_dashboard.neuron_v2 act-range --run RUN
+
 # 4. Neuronpedia export files (model, source set, source, features, activations).
 python -m sae_dashboard.neuron_v2 export --run RUN --corpus CORPUS --out EXPORTS --export-meta export_meta.json
 
-# 5. Upload to R2 (needs R2_S3_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY). --dry-run lists the files.
+# 5. Upload to R2 (needs R2_S3_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY). --dry-run lists the
+#    files; --verify then checks every file's size in R2 (verify does only the check).
 python -m sae_dashboard.neuron_v2 upload --run RUN --corpus CORPUS --dry-run
+python -m sae_dashboard.neuron_v2 upload --run RUN --corpus CORPUS --verify
+python -m sae_dashboard.neuron_v2 verify --run RUN --corpus CORPUS
+
+# 6. Once an inference server has the table: check its neuron search order against the
+#    records (needs INFERENCE_SECRET).
+python -m sae_dashboard.neuron_v2 check-rank POD_URL qwen3-8b 10,20 "The cat sat" "" Qwen/Qwen3-8B
 ```
+
+The release pipeline (`kind: neurons`) runs steps 1 to 5 for you, the table and the check
+included.
 
 `run` options worth knowing:
 

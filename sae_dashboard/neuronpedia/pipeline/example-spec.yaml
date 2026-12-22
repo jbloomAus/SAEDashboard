@@ -30,6 +30,17 @@ sources:
     path_template: resid_post/layer_{layer}_width_16k_l0_medium
     # converter: gemma_3          # sae_lens loader, if it cannot infer one
 
+  # Steering or probe vectors, one file per layer ([n_vectors, d_in] in .pt,
+  # .safetensors or .npy). Each vector is a feature whose activation is its dot
+  # product with the hook's activation; the export keeps the vector for steering.
+  # - kind: vectors
+  #   set_name: my-probes
+  #   set_description: Probe vectors
+  #   layers: [12]
+  #   hook_template: blocks.{layer}.hook_resid_post
+  #   hf_repo_id: my-org/my-vectors          # leave out to read path_template from disk
+  #   path_template: layer_{layer}/vectors.pt
+
   # MLP neurons, made with neuron_v2 in one pass over these layers. Exported to
   # <exports_dir>/<model>/neurons/<layer>/; upload also sends the v2 dashboards to R2
   # (needs R2_S3_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY).
@@ -51,6 +62,15 @@ generate:
   model_backend: interp_engine
   model_dtype: bfloat16
   # work_dir: /data/dashboard_outputs   # raw batch files; default is next to exports_dir
+
+# HeadVis attention-head metrics for the model (optional; see pipeline/headvis.py).
+# generate computes them into <exports_dir>/<model>/headvis/<dataset>/, and import
+# loads them into ModelHeadMetrics and ModelHeadSequence.
+# headvis:
+#   dataset_name: monology/pile-uncopyrighted
+#   n_sequences: 16384
+#   batch_size: 8
+#   model_name: google/gemma-3-4b-pt   # default: model.hf_repo_id
 
 autointerp:
   provider: openrouter

@@ -102,5 +102,7 @@ include = ["sae_dashboard", "README.md", "LICENSE", "pyproject.toml"]
 [tool.semantic_release]
 version_variables = ["sae_dashboard/__init__.py:__version__"]
 version_toml = ["pyproject.toml:project.version"]
-build_command = "pip install uv && uv build"
+# The release bumps the version in pyproject.toml; relock so uv.lock matches it,
+# and stage the lock so it goes into the release commit.
+build_command = "pip install uv && uv lock --upgrade-package sae-dashboard && git add uv.lock && uv build"
 branches = { main = { match = "main" } }

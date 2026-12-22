@@ -47,8 +47,12 @@ from sae_dashboard.layout import SaeVisLayoutConfig
 from sae_dashboard.neuronpedia.neuronpedia_converter import NeuronpediaConverter
 from sae_dashboard.neuronpedia.neuronpedia_export import (
     NeuronpediaExportConfig,
+    add_export_args,
+    default_exports_dir,
     derive_hook_point_from_hook_name,
+    export_args,
     export_neuronpedia_dashboards,
+    missing_export_fields,
     resolve_creator_id,
 )
 from sae_dashboard.neuronpedia.neuronpedia_runner_config import NeuronpediaRunnerConfig
@@ -1347,26 +1351,11 @@ class NeuronpediaRunner:
 
     def _validate_neuronpedia_export_cfg(self) -> None:
         """Ensure all required metadata for the Neuronpedia export is set."""
-        required_fields = {
-            "neuronpedia_creator_name": self.cfg.neuronpedia_creator_name,
-            "neuronpedia_release_id": self.cfg.neuronpedia_release_id,
-            "neuronpedia_release_title": self.cfg.neuronpedia_release_title,
-            "neuronpedia_release_url": self.cfg.neuronpedia_release_url,
-            "neuronpedia_source_set_description": (
-                self.cfg.neuronpedia_source_set_description
-            ),
-            "neuronpedia_model_name": self.cfg.neuronpedia_model_name,
-        }
-        missing = [name for name, value in required_fields.items() if not value]
+        missing = missing_export_fields(self.cfg)
         if missing:
             raise ValueError(
                 "--output-neuronpedia-exports requires all of: "
                 + ", ".join(f"--{name.replace('_', '-')}" for name in missing)
-            )
-        if not self.cfg.np_set_name:
-            raise ValueError(
-                "--output-neuronpedia-exports requires --np-set-name "
-                "(used as the Neuronpedia source-set ID)."
             )
 
     def _detect_model_dims(self) -> Dict[str, int]:
@@ -1387,9 +1376,8 @@ class NeuronpediaRunner:
         assert self.layer is not None
         assert self.model_id is not None
 
-        exports_dir = self.cfg.neuronpedia_exports_dir or os.path.join(
-            os.path.dirname(self.cfg.outputs_dir.rstrip(os.sep)) or ".",
-            "neuronpedia_exports",
+        exports_dir = self.cfg.neuronpedia_exports_dir or default_exports_dir(
+            self.cfg.outputs_dir
         )
 
         export_cfg = NeuronpediaExportConfig(
@@ -1635,106 +1623,10 @@ def main():
     # ------------------------------------------------------------------
     # Neuronpedia bulk-import export flags
     # ------------------------------------------------------------------
-    parser.add_argument(
-        "--output-neuronpedia-exports",
-        action="store_true",
-        help=(
-            "After generating batch-*.json files, also convert them to the "
-            "Neuronpedia bulk-import directory layout (release.jsonl, "
-            "model.jsonl, sourceset.jsonl, source.jsonl, plus gzipped "
-            "per-batch features and activations). Requires "
-            "--neuronpedia-creator-name, --neuronpedia-release-id, "
-            "--neuronpedia-release-title, --neuronpedia-release-url, "
-            "--neuronpedia-source-set-description, --neuronpedia-model-name, "
-            "and --np-set-name."
-        ),
-    )
-    parser.add_argument(
-        "--neuronpedia-exports-dir",
-        type=str,
-        default=None,
-        help=(
-            "Where to write Neuronpedia bulk-import exports. Defaults to "
-            "'<output-dir>/../neuronpedia_exports'. Files end up under "
-            "{exports-dir}/{neuronpedia-model-name}/{layer-source_set}/."
-        ),
-    )
-    parser.add_argument(
-        "--neuronpedia-creator-name",
-        type=str,
-        default=None,
-        help="Display name of the creator (e.g. your team / org name).",
-    )
-    parser.add_argument(
-        "--neuronpedia-creator-id",
-        type=str,
-        default=None,
-        help=(
-            "Neuronpedia creator ID. If omitted, falls back to the "
-            "DEFAULT_CREATOR_ID env var, then to a hardcoded default."
-        ),
-    )
-    parser.add_argument(
-        "--neuronpedia-release-id",
-        type=str,
-        default=None,
-        help=(
-            "Release ID (alphanumeric + dashes). The release is served at "
-            "https://[neuronpedia_domain]/[release_id]."
-        ),
-    )
-    parser.add_argument(
-        "--neuronpedia-release-title",
-        type=str,
-        default=None,
-        help="Human-readable release title (e.g. 'Gemma 4 SAEs').",
-    )
-    parser.add_argument(
-        "--neuronpedia-release-url",
-        type=str,
-        default=None,
-        help="URL for the release (paper / HuggingFace repo / etc).",
-    )
-    parser.add_argument(
-        "--neuronpedia-source-set-description",
-        type=str,
-        default=None,
-        help=(
-            "Human-readable source-set description shown on Neuronpedia "
-            "(e.g. 'Residual Stream - 65k')."
-        ),
-    )
-    parser.add_argument(
-        "--neuronpedia-model-name",
-        type=str,
-        default=None,
-        help=(
-            "Override the model name written to the export. Used as Model.id, "
-            "the export '{model_name}/' subdirectory, and modelId on every "
-            "feature/activation/source/sourceset row. Required with "
-            "--output-neuronpedia-exports."
-        ),
-    )
-    parser.add_argument(
-        "--neuronpedia-hf-weights-repo-id",
-        type=str,
-        default=None,
-        help="HuggingFace repo ID for the SAE weights. Defaults to --sae-set.",
-    )
-    parser.add_argument(
-        "--neuronpedia-hf-weights-path",
-        type=str,
-        default=None,
-        help="HuggingFace path to the SAE weights folder. Defaults to --sae-path.",
-    )
-    parser.add_argument(
-        "--neuronpedia-zero-out-bos-token",
-        action="store_true",
-        help=(
-            "Zero out activations on '<bos>' / '<|endoftext|>' tokens in the "
-            "exported activations. Useful for models like Gemma 2 that "
-            "weren't trained with a BOS token."
-        ),
+    add_export_args(
+        parser,
+        repo_help="HuggingFace repo ID for the SAE weights. Defaults to --sae-set.",
+        path_help="HuggingFace path to the SAE weights folder. Defaults to --sae-path.",
     )
 
     args = parser.parse_args()
@@ -1774,18 +1666,7 @@ def main():
         activation_cache_gpu_gb=args.activation_cache_gpu_gb,
         tokens_path=args.tokens_path,
         free_unused_model_layers=args.free_unused_model_layers,
-        output_neuronpedia_exports=args.output_neuronpedia_exports,
-        neuronpedia_exports_dir=args.neuronpedia_exports_dir,
-        neuronpedia_creator_name=args.neuronpedia_creator_name,
-        neuronpedia_creator_id=args.neuronpedia_creator_id,
-        neuronpedia_release_id=args.neuronpedia_release_id,
-        neuronpedia_release_title=args.neuronpedia_release_title,
-        neuronpedia_release_url=args.neuronpedia_release_url,
-        neuronpedia_source_set_description=args.neuronpedia_source_set_description,
-        neuronpedia_model_name=args.neuronpedia_model_name,
-        neuronpedia_hf_weights_repo_id=args.neuronpedia_hf_weights_repo_id,
-        neuronpedia_hf_weights_path=args.neuronpedia_hf_weights_path,
-        neuronpedia_zero_out_bos_token=args.neuronpedia_zero_out_bos_token,
+        **export_args(args),
     )
 
     runner = NeuronpediaRunner(cfg)

@@ -194,6 +194,8 @@ class ReleaseSpec:
     autointerp: AutoInterpSettings = field(default_factory=AutoInterpSettings)
     destinations: Destinations = field(default_factory=Destinations)
     generate: Dict[str, Any] = field(default_factory=dict)
+    # HeadVis options (see pipeline/headvis.py); empty means no HeadVis.
+    headvis: Dict[str, Any] = field(default_factory=dict)
     spec_path: Optional[str] = None
 
     def source_refs(self, only: Optional[List[str]] = None) -> List[SourceRef]:
@@ -230,7 +232,15 @@ def _layer_of(source_id: str) -> Optional[int]:
 def spec_from_dict(
     data: Dict[str, Any], spec_path: Optional[str] = None
 ) -> ReleaseSpec:
-    allowed = {"release", "model", "sources", "autointerp", "destinations", "generate"}
+    allowed = {
+        "release",
+        "model",
+        "sources",
+        "autointerp",
+        "destinations",
+        "generate",
+        "headvis",
+    }
     unknown = sorted(set(data) - allowed)
     if unknown:
         raise SpecError(
@@ -252,6 +262,7 @@ def spec_from_dict(
         autointerp=_build(AutoInterpSettings, data.get("autointerp"), "autointerp"),
         destinations=_build(Destinations, data.get("destinations"), "destinations"),
         generate=dict(data.get("generate") or {}),
+        headvis=dict(data.get("headvis") or {}),
         spec_path=spec_path,
     )
     if sum(1 for s in spec.sources if s.default) > 1:

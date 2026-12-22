@@ -130,7 +130,7 @@ pip install 'sae-dashboard[neuronpedia]'
 ```
 
 Copy [`example-spec.yaml`](sae_dashboard/neuronpedia/pipeline/example-spec.yaml) and fill it in.
-It holds the release, the model, the sources (`kind: sae` or `kind: neurons`, one entry per
+It holds the release, the model, the sources (`kind: sae`, `kind: vectors` or `kind: neurons`, one entry per
 source set, expanded to one source per layer) and where things go. Then:
 
 ```
@@ -145,11 +145,11 @@ any command to some sources.
 
 | Stage | What it does | Writes outside the machine |
 |---|---|---|
-| `generate` | SAEs: `neuronpedia-runner`, with the options under `generate:`. Neurons: `sae_dashboard.neuron_v2` over all the set's layers. Skips sources already exported (`--force` redoes them). | no |
+| `generate` | SAEs: `neuronpedia-runner`, with the options under `generate:`. Vectors: the vector runner, one file of vectors per layer. Neurons: `sae_dashboard.neuron_v2` over all the set's layers. With a `headvis:` section, also the model's HeadVis attention-head metrics. Skips sources already exported (`--force` redoes them). | no |
 | `autointerp` | Explains every live feature with the model under `autointerp:`, and embeds the explanations. Resumes where it stopped. | API calls only |
 | `validate` | Checks the files, the coverage of explanations and the Model row. `upload` and `import` need it to pass. | no |
 | `upload` | Copies each source to `destinations.s3`, adding or replacing files and never deleting. Neurons also send their v2 dashboards to R2. | with `--write` |
-| `import` | Loads the source into Postgres. Rows that are already there are left alone, so it can be rerun. | with `--write` |
+| `import` | Loads the source into Postgres, and the HeadVis metrics and sequences if the spec has `headvis:`. Rows that are already there are left alone, so it can be rerun. | with `--write` |
 | `finalize` | Sets the Model row's fields from the spec and the default source. | with `--write` |
 
 Secrets come from the environment or a `.env` file next to the spec (or in the current
@@ -160,7 +160,9 @@ default), your usual AWS setup for S3, and `R2_S3_ENDPOINT`, `R2_ACCESS_KEY_ID` 
 
 Each source folder keeps a `manifest.json` of the stages it has been through, which `status`
 reads. Explanation ids are derived from the feature and explainer, so rerunning a stage never
-duplicates rows. On a large production database, `import --no-prewarm` skips loading the
+duplicates rows. HeadVis can also be run on its own, for any Hugging Face model, with
+`python -m sae_dashboard.headvis`: see [docs/headvis.md](docs/headvis.md).
+On a large production database, `import --no-prewarm` skips loading the
 explanation indexes into memory first (useful when they are bigger than `shared_buffers`).
 
 ## Cross-Layer Transcoders (CLTs)

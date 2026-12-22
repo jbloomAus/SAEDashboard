@@ -57,6 +57,9 @@ class FakeNeuronV2:
                 json.dump({"layers": 28, "neurons_per_layer": 3072}, f)
         elif cmd == "records":
             open(os.path.join(opt["--run"], "meta_full.json"), "w").close()
+        elif cmd == "act-range":
+            path = os.path.join(opt["--run"], "neuron_act_range.safetensors")
+            open(path, "w").close()
         elif cmd == "export":
             with open(opt["--export-meta"]) as f:
                 self.export_meta = json.load(f)
@@ -72,7 +75,13 @@ def test_generate_runs_each_step_once(tmp_path) -> None:  # type: ignore[no-unty
     ref = spec.source_refs()[0]
     fake = FakeNeuronV2(spec)
     assert generate_neurons(spec, ref, log=lambda _: None, runner=fake)
-    assert [c[0] for c in fake.calls] == ["tokens", "run", "records", "export"]
+    assert [c[0] for c in fake.calls] == [
+        "tokens",
+        "run",
+        "records",
+        "act-range",
+        "export",
+    ]
     run = fake.calls[1]
     assert run[run.index("--layers") + 1] == "0,3"
     assert run[run.index("--source") + 1] == "dense"
@@ -110,7 +119,7 @@ def test_upload_dashboards_is_a_dry_run_by_default(tmp_path) -> None:  # type: i
     upload_dashboards(spec, ref, log=lambda _: None, runner=calls.append)
     upload_dashboards(spec, ref, write=True, log=lambda _: None, runner=calls.append)
     assert calls[0][0] == "upload" and "--dry-run" in calls[0]
-    assert "--dry-run" not in calls[1]
+    assert "--dry-run" not in calls[1] and "--verify" in calls[1]
 
 
 def test_cli_generate_makes_the_set_once(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]

@@ -216,6 +216,9 @@ def generate_neurons(
         if s.get("workers"):
             argv += ["--workers", str(s["workers"])]
         run(argv)
+    if not os.path.exists(os.path.join(out, "neuron_act_range.safetensors")):
+        log("[neurons] building the act range table for the inference server")
+        run(["act-range", "--run", out])
     meta_path = os.path.join(out, "export_meta.json")
     with open(meta_path, "w") as f:
         json.dump(export_meta(spec, ref, s), f, indent=2)
@@ -274,7 +277,6 @@ def upload_dashboards(
         "--corpus-model",
         s["corpus_model"],
     ]
-    if not write:
-        argv.append("--dry-run")
+    argv.append("--verify" if write else "--dry-run")
     log(f"[neurons] R2 dashboards {'upload' if write else 'dry run'}")
     (runner or _default_runner)(argv)

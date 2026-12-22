@@ -148,6 +148,58 @@ class VectorSet:
             **kwargs,
         )
 
+    @classmethod
+    def from_tensor_file(
+        cls,
+        path: str | Path,
+        hook_point: str,
+        hook_layer: int,
+        model_name: str,
+        names: List[str] | None = None,
+        key: str | None = None,
+        **kwargs: Any,
+    ) -> "VectorSet":
+        """Load vectors [n_vectors, d_in] from a ``.pt``, ``.safetensors`` or ``.npy`` file.
+
+        A file holding a dict of tensors needs ``key`` unless it holds just one. A single
+        vector [d_in] becomes a set of one.
+        """
+        path = str(path)
+        loaded: Any
+        if path.endswith(".safetensors"):
+            from safetensors.torch import load_file
+
+            loaded = load_file(path)
+        elif path.endswith(".npy"):
+            import numpy as np
+
+            loaded = torch.from_numpy(np.load(path))
+        else:
+            loaded = torch.load(path, map_location="cpu", weights_only=True)
+        if isinstance(loaded, dict):
+            if key is None:
+                if len(loaded) != 1:
+                    raise ValueError(
+                        f"{path} holds {sorted(loaded)}; say which one with key="
+                    )
+                key = next(iter(loaded))
+            loaded = loaded[key]
+        vectors = torch.as_tensor(loaded).float()
+        if vectors.dim() == 1:
+            vectors = vectors.unsqueeze(0)
+        if names is None:
+            names = [f"vector_{i}" for i in range(len(vectors))]
+        kwargs.setdefault("hook_head_index", None)
+        kwargs.setdefault("prepend_bos", True)
+        return cls(
+            vectors=vectors,
+            names=names,
+            hook_point=hook_point,
+            hook_layer=hook_layer,
+            model_name=model_name,
+            **kwargs,
+        )
+
     # Kept for backward compatibility: this used to be a duplicate of from_json.
     load_vector_json = from_json
 

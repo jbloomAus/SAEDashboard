@@ -11,10 +11,19 @@ CLI::
     python -m sae_dashboard.neuronpedia.neuronpedia_vector_runner \\
         --vector-set-path vectors.json --dataset-path monology/pile-uncopyrighted \\
         --output-dir out/ [--hook-point blocks.5.mlp.hook_post] [--use-dfa]
+
+    # vectors from a tensor file (.pt, .safetensors or .npy, [n_vectors, d_in]):
+    python -m sae_dashboard.neuronpedia.neuronpedia_vector_runner \\
+        --vectors-path vectors.pt --model-name gemma-2-2b --hook-point blocks.12.hook_resid_post \\
+        --dataset-path monology/pile-uncopyrighted --output-dir out/
+
+With ``--output-neuronpedia-exports`` (and the ``--neuronpedia-*`` release flags) the batch
+files are also converted to Neuronpedia's export layout, as ``neuronpedia-runner`` does for SAEs.
 """
 
 import argparse
 import gc
+import json
 import os
 from datetime import datetime
 from pathlib import Path
@@ -43,7 +52,20 @@ from sae_dashboard.neuronpedia.dashboard_runner_utils import (
     write_run_settings,
 )
 from sae_dashboard.neuronpedia.neuronpedia_converter import NeuronpediaConverter
-from sae_dashboard.neuronpedia.neuronpedia_runner import HTML_ANOMALIES
+from sae_dashboard.neuronpedia.neuronpedia_export import (
+    NeuronpediaExportConfig,
+    add_export_args,
+    default_exports_dir,
+    derive_hook_point_from_hook_name,
+    export_args,
+    export_neuronpedia_dashboards,
+    missing_export_fields,
+    resolve_creator_id,
+)
+from sae_dashboard.neuronpedia.neuronpedia_runner import (
+    HTML_ANOMALIES,
+    model_dims_from_config,
+)
 from sae_dashboard.neuronpedia.neuronpedia_runner_config import (
     NeuronpediaVectorRunnerConfig,
 )
@@ -81,6 +103,8 @@ class NeuronpediaVectorRunner:
         self.cfg = cfg
         self.vector_set = vector_set
         self.prepend_tokens_length: Optional[int] = None
+        if cfg.output_neuronpedia_exports:
+            self._check_export_cfg()
 
         self._setup_devices()
         self._configure_dtypes()
@@ -197,6 +221,65 @@ class NeuronpediaVectorRunner:
             )
         if self.cfg.use_dfa and not hook_name.endswith("hook_z"):
             raise ValueError(f"DFA is only supported for hook_z, got {hook_name!r}")
+
+    def _check_export_cfg(self) -> None:
+        """Fail before generating anything if the export is missing metadata."""
+        cfg = self.cfg
+        if not cfg.neuronpedia_model_name:
+            cfg.neuronpedia_model_name = self.vector_set.cfg.model_name
+        missing = missing_export_fields(cfg)
+        if missing:
+            raise ValueError(
+                "--output-neuronpedia-exports requires all of: "
+                + ", ".join(f"--{name.replace('_', '-')}" for name in missing)
+            )
+        if not cfg.include_original_vectors_in_output:
+            # Neuronpedia steers with each feature's vector, so the export needs them.
+            print("Neuronpedia export: including each vector in the batch files")
+            cfg.include_original_vectors_in_output = True
+
+    def export(self) -> str:
+        """Convert the batch files to the Neuronpedia export layout; returns its folder."""
+        cfg = self.cfg
+        assert cfg.np_set_name is not None
+        assert cfg.neuronpedia_creator_name is not None
+        assert cfg.neuronpedia_release_id is not None
+        assert cfg.neuronpedia_release_title is not None
+        assert cfg.neuronpedia_release_url is not None
+        assert cfg.neuronpedia_source_set_description is not None
+        assert cfg.neuronpedia_model_name is not None
+        print(
+            "\n========== Converting batch outputs to Neuronpedia exports ==========\n"
+        )
+        return export_neuronpedia_dashboards(
+            NeuronpediaExportConfig(
+                saedashboard_output_dir=cfg.outputs_dir,
+                exports_dir=cfg.neuronpedia_exports_dir
+                or default_exports_dir(cfg.outputs_dir),
+                creator_name=cfg.neuronpedia_creator_name,
+                creator_id=resolve_creator_id(cfg.neuronpedia_creator_id),
+                release_id=cfg.neuronpedia_release_id,
+                release_title=cfg.neuronpedia_release_title,
+                url=cfg.neuronpedia_release_url,
+                model_name=cfg.neuronpedia_model_name,
+                neuronpedia_source_set_id=cfg.np_set_name,
+                neuronpedia_source_set_description=cfg.neuronpedia_source_set_description,
+                hf_weights_repo_id=cfg.neuronpedia_hf_weights_repo_id or "",
+                hf_weights_path=cfg.neuronpedia_hf_weights_path or "",
+                hook_point=derive_hook_point_from_hook_name(
+                    self.vector_set.cfg.hook_name
+                ),
+                layer_num=self.vector_set.cfg.hook_layer,
+                prompts_huggingface_dataset_path=cfg.huggingface_dataset_path,
+                n_prompts_total=cfg.n_prompts_total,
+                n_tokens_in_prompt=cfg.n_tokens_in_prompt,
+                zero_out_bos_token=cfg.neuronpedia_zero_out_bos_token,
+                model_fields={
+                    **model_dims_from_config(getattr(self, "model", None)),
+                    **(cfg.neuronpedia_model_fields or {}),
+                },
+            )
+        )
 
     def create_output_directory(self) -> str:
         """Creates ``{outputs_dir}/{model}_{hook}`` for the batch files."""
@@ -359,6 +442,9 @@ class NeuronpediaVectorRunner:
         if self.cfg.use_wandb:
             wandb.sdk.finish()
 
+        if self.cfg.output_neuronpedia_exports:
+            self.export()
+
 
 def main():
     parser = argparse.ArgumentParser(
@@ -372,7 +458,22 @@ def main():
         "--dataset-path", required=True, help="HuggingFace dataset path"
     )
     parser.add_argument(
-        "--vector-set-path", required=True, help="Path to the vector set JSON file"
+        "--vector-set-path", help="A VectorSet JSON file (saved with VectorSet.save)"
+    )
+    parser.add_argument(
+        "--vectors-path",
+        help="Instead of --vector-set-path: a tensor file of vectors [n_vectors, d_in] "
+        "(.pt, .safetensors or .npy). Needs --model-name and --hook-point.",
+    )
+    parser.add_argument(
+        "--model-name", help="TransformerLens model name, with --vectors-path"
+    )
+    parser.add_argument(
+        "--activation-thresholds-path",
+        help="JSON file mapping a vector index to the activation it must pass to count",
+    )
+    parser.add_argument(
+        "--np-set-name", help="Neuronpedia source set id, for the export"
     )
     parser.add_argument(
         "--hook-point",
@@ -501,8 +602,21 @@ def main():
         nargs="+",
         help="Positions to ignore in sequences",
     )
+    add_export_args(
+        parser,
+        repo_help="HuggingFace repo the vectors came from, for the Source row.",
+        path_help="Path of the vectors file in that repo, for the Source row.",
+    )
 
     args = parser.parse_args()
+    if bool(args.vector_set_path) == bool(args.vectors_path):
+        parser.error("give one of --vector-set-path and --vectors-path")
+    if args.vectors_path and not (args.model_name and args.hook_point):
+        parser.error("--vectors-path needs --model-name and --hook-point")
+    thresholds = None
+    if args.activation_thresholds_path:
+        with open(args.activation_thresholds_path) as f:
+            thresholds = {int(k): v for k, v in json.load(f).items()}
 
     cfg = NeuronpediaVectorRunnerConfig(
         outputs_dir=args.output_dir,
@@ -534,11 +648,24 @@ def main():
         shuffle_tokens=args.shuffle_tokens,
         prefix_str=args.prefix_str,
         ignore_positions=args.ignore_positions,
+        activation_thresholds=thresholds,
+        np_set_name=args.np_set_name,
+        **export_args(args),
     )
 
-    vector_set = VectorSet.load(args.vector_set_path)
-    if args.hook_point is not None:
-        vector_set = retarget_vector_set(vector_set, args.hook_point)
+    if args.vectors_path:
+        layer = hook_layer(args.hook_point)
+        vector_set = VectorSet.from_tensor_file(
+            args.vectors_path,
+            hook_point=args.hook_point,
+            hook_layer=layer if layer is not None else 0,
+            model_name=args.model_name,
+            names=args.vector_names,
+        )
+    else:
+        vector_set = VectorSet.load(args.vector_set_path)
+        if args.hook_point is not None:
+            vector_set = retarget_vector_set(vector_set, args.hook_point)
     runner = NeuronpediaVectorRunner(vector_set=vector_set, cfg=cfg)
     runner.run()
 

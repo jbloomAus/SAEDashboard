@@ -4,12 +4,13 @@ Commands (each takes ``--sources`` to limit it to some source ids or layers):
 
   status     what each source has done so far
   generate   make dashboards and export them (GPU): neuronpedia-runner for SAEs,
-             neuron_v2 for neurons
+             the vector runner for vectors, neuron_v2 for neurons, and the
+             model's HeadVis tree if the spec has a headvis: section
   autointerp explain features that have no explanation yet
   validate   check the exported files
   upload     copy the export to destinations.s3, never deleting; neurons also send
              their v2 dashboards to R2 (dry run unless --write)
-  import     load into Postgres (dry run unless --write)
+  import     load into Postgres, HeadVis included (dry run unless --write)
   finalize   set the Model row from the spec (dry run unless --write)
   run        generate, autointerp, validate, upload, import, finalize in order
              (generate skips sources it has already finished)
@@ -207,6 +208,11 @@ def _run(
     for stage in STAGES:
         if stage not in stages:
             continue
+        if spec.headvis and stage in ("generate", "import"):
+            if args.sources:
+                log(f"[headvis] {stage} skipped: --sources limits this run to sources")
+            elif not _run_headvis(stage, spec, args, log):
+                failures.setdefault(stage, []).append("headvis")
         if stage == "finalize":
             from sae_dashboard.neuronpedia.pipeline.db_import import database_url
             from sae_dashboard.neuronpedia.pipeline.finalize import finalize_model
@@ -229,6 +235,16 @@ def _run(
     return 0
 
 
+def _run_headvis(
+    stage: str, spec: ReleaseSpec, args: argparse.Namespace, log: Callable[[str], None]
+) -> bool:
+    from sae_dashboard.neuronpedia.pipeline import headvis
+
+    if stage == "generate":
+        return headvis.generate_headvis(spec, force=args.force, log=log)
+    return headvis.import_headvis(spec, write=args.write, log=log)
+
+
 def _run_stage(
     stage: str,
     spec: ReleaseSpec,
@@ -240,9 +256,6 @@ def _run_stage(
     if stage == "generate":
         from sae_dashboard.neuronpedia.pipeline.generate import run_generate
 
-        if ref.kind == "vectors":
-            log(f"[{ref.source_id}] generate: vector sources are not handled yet")
-            return True
         done = read_manifest(source_dir)["stages"].get("generate", {})
         exported = bool(batch_files(os.path.join(source_dir, "features")))
         if (done.get("ok") or exported) and not args.force:
