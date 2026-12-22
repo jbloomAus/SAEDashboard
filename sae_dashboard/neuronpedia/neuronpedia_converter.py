@@ -385,14 +385,14 @@ class NeuronpediaConverter:
                 dfa_data = feature_data.dfa_data[sequence.original_index]
                 # Round DFA values to three decimal points
                 activation.dfa_values = [
-                    round(v, 3) for v in dfa_data["dfaValues"][1:]
-                ]  # Skip BOS token
+                    round(v, 3) for v in dfa_data["dfaValues"][sequence.window_start :]
+                ]  # Skip the BOS token unless the window keeps its first token
                 activation.dfa_maxValue = round(
                     max(activation.dfa_values), 3
                 )  # Recalculate max to skip BOS token
                 activation.dfa_targetIndex = (
-                    dfa_data["dfaTargetIndex"] - 1
-                )  # Adjust for BOS token
+                    dfa_data["dfaTargetIndex"] - sequence.window_start
+                )  # Adjust for a skipped BOS token
             else:
                 # print(
                 #     f"Warning: DFA data not found for sequence index {sequence.original_index}"
@@ -414,7 +414,9 @@ class NeuronpediaConverter:
                 v if v >= threshold else 0.0 for v in activation.values
             ]
 
-        activation.qualifying_token_index = sequence.qualifying_token_index - 1
+        activation.qualifying_token_index = (
+            sequence.qualifying_token_index - sequence.window_start
+        )
 
         return activation
 

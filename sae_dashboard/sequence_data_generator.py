@@ -151,7 +151,7 @@ class SequenceDataGenerator:
         padded_buffer_width = (
             self.seq_cfg.buffer[0] + self.seq_cfg.buffer[1] + 2
             if self.seq_cfg.buffer is not None
-            else seq_length
+            else seq_length + int(self.seq_cfg.keep_first_token)
         )
 
         return buffer, padded_buffer_width, seq_length
@@ -223,14 +223,19 @@ class SequenceDataGenerator:
                 [indices_buf[..., 0], indices_buf[..., 1] + buffer_tensor], dim=-1
             )
         else:
-            # If we don't specify a sequence, then do all of the indices.
+            # If we don't specify a sequence, then do all of the indices. As with a buffer, column 0
+            # is the token before the sequence and is not displayed, so position 0 is only shown when
+            # keep_first_token puts a stand-in (position 0 again) in front of it.
+            positions = torch.arange(seq_length)
+            if self.seq_cfg.keep_first_token:
+                positions = torch.cat([positions[:1], positions])
             indices_buf = torch.stack(
                 [
                     einops.repeat(
-                        indices_bold[:, 0], "n_bold -> n_bold seq", seq=seq_length
+                        indices_bold[:, 0], "n_bold -> n_bold seq", seq=len(positions)
                     ),  # batch indices of bold tokens
                     einops.repeat(
-                        torch.arange(seq_length), "seq -> n_bold seq", n_bold=n_bold
+                        positions, "seq -> n_bold seq", n_bold=n_bold
                     ),  # all sequence indices
                 ],
                 dim=-1,
@@ -368,6 +373,11 @@ class SequenceDataGenerator:
             #     sequence_groups_data.append(SequenceGroupData(group_name, seq_data))
 
         else:
+            window_start = (
+                0
+                if self.seq_cfg.buffer is None and self.seq_cfg.keep_first_token
+                else 1
+            )
             for group_idx, group_name in enumerate(indices_dict.keys()):
                 seq_data = [
                     SequenceData(
@@ -377,6 +387,7 @@ class SequenceDataGenerator:
                         feat_acts=[round(f, 4) if f else f for f in feat_acts_list[i]],
                         token_logits=token_logits_list[i],
                         qualifying_token_index=int(indices_bold_list[i][1]),
+                        window_start=window_start,
                     )
                     for i in range(
                         group_sizes_cumsum[group_idx], group_sizes_cumsum[group_idx + 1]

@@ -326,6 +326,8 @@ class SequenceData:
 
     original_index: int = 0
     qualifying_token_index: int = 0
+    # Prompt position of token_ids[0]: 1 when the prompt's first token was dropped as a BOS.
+    window_start: int = 1
     token_ids: list[int] = field(default_factory=list)
     feat_acts: list[float] = field(default_factory=list)
     loss_contribution: list[float] = field(default_factory=list)

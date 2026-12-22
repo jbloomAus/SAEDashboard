@@ -67,6 +67,9 @@ class PromptConfig(BaseComponentConfig):
 class SequencesConfig(BaseComponentConfig):
     buffer: tuple[int, int] | None = (5, 5)
     compute_buffer: bool = True
+    # With buffer=None, show each window's first token. Without it, position 0 is dropped as a BOS,
+    # which hides a real token when the prompts have no BOS.
+    keep_first_token: bool = False
     n_quantiles: int = 10
     top_acts_group_size: int = 20
     quantile_group_size: int = 5
@@ -88,6 +91,7 @@ class SequencesConfig(BaseComponentConfig):
                 <= int(
                     other.compute_buffer
                 ),  # we can't compute the buffer if we didn't in `other`
+                self.keep_first_token == other.keep_first_token,
                 self.n_quantiles
                 in {
                     0,

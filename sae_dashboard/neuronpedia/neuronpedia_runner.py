@@ -1259,6 +1259,14 @@ class NeuronpediaRunner:
                                 stack_mode="stack-all",
                                 buffer=None,  # type: ignore
                                 compute_buffer=True,
+                                # Without a BOS or a prefix, a prompt's first token is a real
+                                # one: show it. A prefix (e.g. <|endoftext|> for Qwen3.5) still
+                                # takes position 0 and stays hidden.
+                                keep_first_token=getattr(
+                                    self.sae.cfg.metadata, "prepend_bos", True
+                                )
+                                is False
+                                and self.cfg.prefix_str is None,
                                 n_quantiles=self.cfg.n_quantiles,
                                 top_acts_group_size=self.cfg.top_acts_group_size,
                                 quantile_group_size=self.cfg.quantile_group_size,
