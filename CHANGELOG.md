@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## v1.6.2 (2026-12-22)
+
+### Fix
+
+* fix: use the negative logits and save the pole in bottom-mode autointerp
+
+Bottom mode explains the most negative activations with their sign
+flipped, but it sent the explainer the positive logits. It now sends
+neg_str for every explainer type that uses logits.
+
+- Examples are picked by their negative peak, and rows without a negative
+  activation are left out. Features with none are skipped as dead.
+- Explanations are saved with pole NEGATIVE and aspect ACTIVATION instead
+  of a suffix on the description. Resume and validate still recognise
+  files that have the suffix.
+
+Co-Authored-By: Claude Code &lt;noreply@anthropic.com&gt; ([`d51cbe6`](https://github.com/jbloomAus/SAEDashboard/commit/d51cbe66aea2e76df82bab204f03ead96a6a9165))
+
 ## v1.6.1 (2026-12-22)
 
 ### Fix
