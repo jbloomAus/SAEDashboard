@@ -1,5 +1,20 @@
 # CHANGELOG
 
+## v1.6.1 (2026-12-22)
+
+### Fix
+
+* fix: keep the first token of full-window sequences when there is no BOS
+
+Full-window sequence data dropped position 0 on the assumption that it is
+a BOS token. For SAEs run with prepend_bos=False and no prefix, position 0
+is a real token, so its activation was hidden and the converter shifted
+qualifying indices by one. SequencesConfig gains keep_first_token, which
+the Neuronpedia runner turns on in that case; the converter now offsets
+by each sequence&#39;s window_start instead of a fixed 1.
+
+Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`d48e721`](https://github.com/jbloomAus/SAEDashboard/commit/d48e721d988a612769db4de6a0227c6b9aa5145e))
+
 ## v1.6.0 (2026-12-22)
 
 ### Feature
