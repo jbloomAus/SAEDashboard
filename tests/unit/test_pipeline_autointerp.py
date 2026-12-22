@@ -380,7 +380,7 @@ def test_requests_share_one_pooled_client(tmp_path, monkeypatch) -> None:  # typ
             return client
 
         async def aclose(self) -> None:
-            closed.append(self._client is not None)
+            closed.append(bool(self._clients))
             await super().aclose()
 
     async def no_sleep(_: float) -> None:
@@ -397,7 +397,8 @@ def test_requests_share_one_pooled_client(tmp_path, monkeypatch) -> None:  # typ
     assert result.explained == 4 and result.failed == []
     pools = [m for m in made if isinstance(m, Pooled)]
     clients = {id(m) for m in made if not isinstance(m, Pooled)}
-    assert len(pools) == 1 and len(clients) == 1  # one client for every request
+    # one set of pools for the run, used in turn, not a client per request
+    assert len(pools) == 1 and len(clients) == min(5, pools[0].n_pools)
     assert closed == [True]
     assert len(bodies) == 5 and set(headers) == {"Bearer test-key"}
     assert all("max_completion_tokens" in b and "max_tokens" not in b for b in bodies)
@@ -415,7 +416,7 @@ def test_shared_http_is_per_event_loop() -> None:
         return shared.get() is shared.get()
 
     assert asyncio.run(two())
-    first = shared._client
+    first = shared._clients[0]
 
     async def again() -> Any:
         client = shared.get()
@@ -423,3 +424,19 @@ def test_shared_http_is_per_event_loop() -> None:
         return client
 
     assert asyncio.run(again()) is not first
+
+
+def test_shared_http_splits_connections_over_small_pools() -> None:
+    import asyncio
+
+    from sae_dashboard.neuronpedia.pipeline.autointerp import SharedHttp
+
+    shared = SharedHttp(316)
+    assert shared.n_pools == 20 and shared.per_pool * shared.n_pools >= 316
+
+    async def go() -> int:
+        seen = {id(shared.get()) for _ in range(100)}
+        await shared.aclose()
+        return len(seen)
+
+    assert asyncio.run(go()) == 20

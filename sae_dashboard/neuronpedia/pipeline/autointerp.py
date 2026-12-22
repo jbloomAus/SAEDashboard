@@ -339,36 +339,49 @@ def finish_explanation(raw: str, job: _Job) -> Optional[str]:
 
 
 class SharedHttp:
-    """One pooled HTTP client per event loop, so requests reuse keep-alive
+    """Pooled HTTP clients per event loop, so requests reuse keep-alive
     connections instead of a new connection and TLS handshake for each one
-    (the explainer client opens a fresh httpx.AsyncClient per request)."""
+    (the explainer client opens a fresh httpx.AsyncClient per request).
 
-    def __init__(self, max_connections: int, transport: Any = None):
+    The connections are split over several small pools used in turn: one
+    httpx pool with hundreds of connections spends most of its time in its own
+    bookkeeping (CPU per request grows with the pool size)."""
+
+    def __init__(self, max_connections: int, transport: Any = None, per_pool: int = 16):
         self.max_connections = max_connections
         self.transport = transport
-        self._client: Any = None
+        self.n_pools = max(1, -(-max_connections // per_pool))
+        self.per_pool = -(-max_connections // self.n_pools)
+        self._clients: List[Any] = []
+        self._next = 0
         self._loop: Any = None
 
     def get(self) -> Any:
         import httpx
 
         loop = asyncio.get_running_loop()
-        if self._client is None or self._loop is not loop:
-            self._client = httpx.AsyncClient(
-                limits=httpx.Limits(
-                    max_connections=self.max_connections,
-                    max_keepalive_connections=self.max_connections,
-                    keepalive_expiry=30.0,
-                ),
-                transport=self.transport,
-            )
+        if not self._clients or self._loop is not loop:
+            self._clients = [
+                httpx.AsyncClient(
+                    limits=httpx.Limits(
+                        max_connections=self.per_pool,
+                        max_keepalive_connections=self.per_pool,
+                        keepalive_expiry=30.0,
+                    ),
+                    transport=self.transport,
+                )
+                for _ in range(self.n_pools)
+            ]
             self._loop = loop
-        return self._client
+        client = self._clients[self._next % self.n_pools]
+        self._next += 1
+        return client
 
     async def aclose(self) -> None:
-        if self._client is not None and self._loop is asyncio.get_running_loop():
-            await self._client.aclose()
-        self._client = None
+        if self._clients and self._loop is asyncio.get_running_loop():
+            for client in self._clients:
+                await client.aclose()
+        self._clients = []
         self._loop = None
 
 
