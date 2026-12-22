@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## v1.6.4 (2026-12-22)
+
+### Fix
+
+* fix: split autointerp connections over small pools
+
+One httpx pool with hundreds of connections spends most of its time on
+its own bookkeeping: at concurrency 256 a request cost about 45 ms of
+client CPU, which made 1.6.3 slower than opening a client per request.
+The connections are now split over pools of about 16, used in turn,
+which brings it to about 0.3 ms per request.
+
+Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`3ade1e0`](https://github.com/jbloomAus/SAEDashboard/commit/3ade1e057da2f91a347a76700afe0f4ef94493c3))
+
 ## v1.6.3 (2026-12-22)
 
 ### Fix
