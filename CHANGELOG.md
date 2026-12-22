@@ -1,5 +1,28 @@
 # CHANGELOG
 
+## v1.6.0 (2026-12-22)
+
+### Feature
+
+* feat: vector exports, HeadVis, and the rest of the neuron dashboard tooling
+
+The last of neuronpedia&#39;s manual release scripts move here.
+
+- The vector runner writes Neuronpedia exports, and the release pipeline
+  generates kind: vectors sources (VectorSet.from_tensor_file loads .pt,
+  .safetensors and .npy files).
+- HeadVis attention-head metrics: python -m sae_dashboard.headvis
+  {compute,run-all,load-metrics,load-sequences}, and a headvis: section in a
+  release spec (generate computes the tree, import loads it). The loaders use
+  psycopg 3 and are dry runs unless --write.
+- neuron_v2 gains corpus, act-range (the inference server&#39;s act range table,
+  checked against the records), verify and upload --verify (R2 sizes), and
+  check-rank. Neuron sources now build the table and verify their upload.
+- The release build relocks uv.lock to the new version, so main&#39;s locked
+  sync keeps working after each release.
+
+Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`ce18374`](https://github.com/jbloomAus/SAEDashboard/commit/ce18374d5be7696dee4f426c63f4273fa3c72d5e))
+
 ## v1.5.0 (2026-12-22)
 
 ### Feature
