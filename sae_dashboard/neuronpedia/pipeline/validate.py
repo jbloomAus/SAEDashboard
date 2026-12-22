@@ -9,6 +9,8 @@ Errors stop the pipeline; warnings are printed and recorded. The checks:
 * explanations: no feature explained twice by the same explainer, and the
   share of live features with an explanation is at least
   ``autointerp.min_coverage``;
+* scores (optional): each one belongs to an explanation in the export, and with
+  ``scoring.enabled`` a warning when some explanations have no score;
 * ``model.jsonl`` has a layer count and neuron count (``finalize`` can set
   them from the spec when the export left them at 0).
 """
@@ -30,6 +32,10 @@ from sae_dashboard.neuronpedia.pipeline.exports import (
     iter_jsonl_gz,
     read_jsonl,
     record_stage,
+)
+from sae_dashboard.neuronpedia.pipeline.scoring import (
+    SCORES_FOLDER,
+    scored_explanations,
 )
 from sae_dashboard.neuronpedia.pipeline.spec import ReleaseSpec, SourceRef
 
@@ -62,7 +68,8 @@ def validate_source(
     _check_metadata(spec, ref, source_dir, res)
     features, live = _check_features(spec, source_dir, res)
     _check_activations(source_dir, features, live, res)
-    _check_explanations(spec, source_dir, live, require_explanations, res)
+    ids = _check_explanations(spec, source_dir, live, require_explanations, res)
+    _check_scores(spec, source_dir, ids, res)
 
     record_stage(
         source_dir,
@@ -162,7 +169,9 @@ def _check_explanations(
     live: Set[str],
     require_explanations: bool,
     res: ValidationResult,
-) -> None:
+) -> Set[str]:
+    """Returns the ids of the explanations."""
+    ids: Set[str] = set()
     keys: Counter[Tuple[str, str, str, bool]] = Counter()
     explained: Set[str] = set()
     for path in batch_files(os.path.join(source_dir, "explanations")):
@@ -176,6 +185,7 @@ def _check_explanations(
             )
             keys[key] += 1
             explained.add(idx)
+            ids.add(str(row.get("id")))
     twice = [k for k, n in keys.items() if n > 1]
     if twice:
         res.errors.append(
@@ -185,7 +195,7 @@ def _check_explanations(
     coverage = len(live & explained) / len(live) if live else 1.0
     res.stats.update(explanations=sum(keys.values()), coverage=round(coverage, 4))
     if not require_explanations:
-        return
+        return ids
     if not explained:
         res.errors.append("explanations/ has no explanations; run autointerp first")
     elif coverage < spec.autointerp.min_coverage:
@@ -193,6 +203,22 @@ def _check_explanations(
             f"only {coverage:.1%} of live features have an explanation "
             f"(autointerp.min_coverage is {spec.autointerp.min_coverage:.0%})"
         )
+    return ids
+
+
+def _check_scores(
+    spec: ReleaseSpec, source_dir: str, explanation_ids: Set[str], res: ValidationResult
+) -> None:
+    scored = scored_explanations(os.path.join(source_dir, SCORES_FOLDER))
+    if not scored and not spec.scoring.enabled:
+        return
+    res.stats.update(scored_explanations=len(scored))
+    stray = scored - explanation_ids
+    if stray:
+        res.errors.append(f"{len(stray)} scores belong to no explanation in the export")
+    unscored = len(explanation_ids - scored)
+    if unscored and spec.scoring.enabled:
+        res.warnings.append(f"{unscored} explanations have no score")
 
 
 def _int(value: str) -> int:

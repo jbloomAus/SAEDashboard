@@ -7,17 +7,18 @@ Commands (each takes ``--sources`` to limit it to some source ids or layers):
              the vector runner for vectors, neuron_v2 for neurons, and the
              model's HeadVis tree if the spec has a headvis: section
   autointerp explain features that have no explanation yet
+  score      rate the explanations with Jev (off unless scoring.enabled is true)
   validate   check the exported files
   upload     copy the export to destinations.s3, never deleting; neurons also send
              their v2 dashboards to R2 (dry run unless --write)
   import     load into Postgres, HeadVis included (dry run unless --write)
   finalize   set the Model row from the spec (dry run unless --write)
-  run        generate, autointerp, validate, upload, import, finalize in order
+  run        generate, autointerp, score (if enabled), validate, upload, import, finalize in order
              (generate skips sources it has already finished)
 
 Secrets come from the environment, or from a ``.env`` file next to the spec or
 in the current directory: ``OPENROUTER_API_KEY`` / ``OPENAI_API_KEY`` for
-auto-interp and embeddings, and the variable named by ``destinations.db_env``
+auto-interp and embeddings, ``TYPESAFE_API_KEY`` for scoring, and the variable named by ``destinations.db_env``
 (``POSTGRES_URL_NON_POOLING`` by default) for the database.
 """
 
@@ -36,7 +37,15 @@ from sae_dashboard.neuronpedia.pipeline.spec import (
     load_spec,
 )
 
-STAGES = ("generate", "autointerp", "validate", "upload", "import", "finalize")
+STAGES = (
+    "generate",
+    "autointerp",
+    "score",
+    "validate",
+    "upload",
+    "import",
+    "finalize",
+)
 
 
 def load_dotenv_files(paths: List[str]) -> List[str]:
@@ -81,6 +90,9 @@ def cmd_status(
             folder: len(batch_files(os.path.join(d, folder)))
             for folder in ("features", "activations", "explanations")
         }
+        scores = len(batch_files(os.path.join(d, "explanation-scores")))
+        if scores:
+            counts["scores"] = scores
         files = " ".join(f"{k[:4]}={v}" for k, v in counts.items())
         stages = read_manifest(d)["stages"]
         marks = " ".join(
@@ -113,11 +125,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--limit",
         type=int,
-        help="autointerp: explain at most this many features (for a test)",
+        help="autointerp/score: explain or score at most this many (for a test)",
     )
     parser.add_argument(
         "--parts",
-        help="import: comma-separated subset of metadata,features,activations,explanations,token-lists",
+        help="import: comma-separated subset of metadata,features,activations,explanations,explanation-scores,token-lists",
     )
     parser.add_argument(
         "--update-features",
@@ -178,9 +190,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     stages: List[str]
     if args.command == "run":
-        stages = (
-            [s.strip() for s in args.stages.split(",")] if args.stages else list(STAGES)
-        )
+        if args.stages:
+            stages = [s.strip() for s in args.stages.split(",")]
+        else:
+            stages = [s for s in STAGES if s != "score" or spec.scoring.enabled]
         bad = sorted(set(stages) - set(STAGES))
         if bad:
             log(f"unknown stage(s) {bad}")
@@ -275,6 +288,12 @@ def _run_stage(
         # A few features that never get an explanation are normal; validate's
         # coverage check decides whether the source can go on.
         run_autointerp(spec, ref, limit=args.limit, log=log)
+        return True
+    if stage == "score":
+        from sae_dashboard.neuronpedia.pipeline.scoring import run_scoring
+
+        # A few failed scores are normal, and running again fills them in.
+        run_scoring(spec, ref, limit=args.limit, log=log)
         return True
     if stage == "validate":
         from sae_dashboard.neuronpedia.pipeline.validate import validate_source

@@ -147,13 +147,14 @@ any command to some sources.
 |---|---|---|
 | `generate` | SAEs: `neuronpedia-runner`, with the options under `generate:`. Vectors: the vector runner, one file of vectors per layer. Neurons: `sae_dashboard.neuron_v2` over all the set's layers. With a `headvis:` section, also the model's HeadVis attention-head metrics. Skips sources already exported (`--force` redoes them). | no |
 | `autointerp` | Explains every live feature with the model under `autointerp:`, and embeds the explanations. Resumes where it stopped. | API calls only |
+| `score` | Off by default: `run` includes it only with `scoring.enabled: true`. Rates each explanation against its top activations with Jev (`jev_score-1_16`), within the rate limits under `scoring:`. Resumes where it stopped. | API calls only |
 | `validate` | Checks the files, the coverage of explanations and the Model row. `upload` and `import` need it to pass. | no |
 | `upload` | Copies each source to `destinations.s3`, adding or replacing files and never deleting. Neurons also send their v2 dashboards to R2. | with `--write` |
 | `import` | Loads the source into Postgres, and the HeadVis metrics and sequences if the spec has `headvis:`. Rows that are already there are left alone, so it can be rerun. | with `--write` |
 | `finalize` | Sets the Model row's fields from the spec and the default source. | with `--write` |
 
 Secrets come from the environment or a `.env` file next to the spec (or in the current
-folder), never from the spec: `OPENROUTER_API_KEY` or `OPENAI_API_KEY` for auto-interp, the
+folder), never from the spec: `OPENROUTER_API_KEY` or `OPENAI_API_KEY` for auto-interp, `TYPESAFE_API_KEY` for scoring, the
 database URL in the variable named by `destinations.db_env` (`POSTGRES_URL_NON_POOLING` by
 default), your usual AWS setup for S3, and `R2_S3_ENDPOINT`, `R2_ACCESS_KEY_ID` and
 `R2_SECRET_ACCESS_KEY` for R2.

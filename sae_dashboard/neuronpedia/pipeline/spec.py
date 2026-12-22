@@ -163,6 +163,28 @@ class AutoInterpSettings:
 
 
 @dataclass
+class ScoringSettings:
+    """Scoring of the explanations with Jev (see pipeline/scoring.py)."""
+
+    enabled: bool = False  # whether `run` includes the score stage
+    api_key_env: str = "TYPESAFE_API_KEY"
+    # TypeSafe's default account limits. They cap one run, so split them between
+    # runs that score at the same time.
+    requests_per_second: float = 80
+    tokens_per_second: float = 100_000
+    concurrency: int = 128
+    # Keep each score's example texts in jsonDetails, as the webapp does. That is
+    # about 10 KB per score, so it is off for bulk runs.
+    store_examples: bool = False
+    flush_every: int = 1000  # scores per output file
+
+    def __post_init__(self) -> None:
+        for name in ("requests_per_second", "tokens_per_second", "concurrency"):
+            if getattr(self, name) <= 0:
+                raise SpecError(f"scoring.{name} must be above 0")
+
+
+@dataclass
 class Destinations:
     exports_dir: str = "exports"
     s3: Optional[str] = None  # e.g. s3://neuronpedia-datasets/v1
@@ -192,6 +214,7 @@ class ReleaseSpec:
     model: ModelInfo
     sources: List[SourceInfo]
     autointerp: AutoInterpSettings = field(default_factory=AutoInterpSettings)
+    scoring: ScoringSettings = field(default_factory=ScoringSettings)
     destinations: Destinations = field(default_factory=Destinations)
     generate: Dict[str, Any] = field(default_factory=dict)
     # HeadVis options (see pipeline/headvis.py); empty means no HeadVis.
@@ -237,6 +260,7 @@ def spec_from_dict(
         "model",
         "sources",
         "autointerp",
+        "scoring",
         "destinations",
         "generate",
         "headvis",
@@ -260,6 +284,7 @@ def spec_from_dict(
             for i, s in enumerate(sources_data)  # type: ignore[arg-type]
         ],
         autointerp=_build(AutoInterpSettings, data.get("autointerp"), "autointerp"),
+        scoring=_build(ScoringSettings, data.get("scoring"), "scoring"),
         destinations=_build(Destinations, data.get("destinations"), "destinations"),
         generate=dict(data.get("generate") or {}),
         headvis=dict(data.get("headvis") or {}),

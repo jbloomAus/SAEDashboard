@@ -192,7 +192,7 @@ wheels = [
 
 [[package]]
 name = "automated-interpretability"
-version = "0.0.26"
+version = "0.0.27"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "blobfile" },
@@ -205,9 +205,9 @@ dependencies = [
     { name = "scikit-learn", version = "1.10.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "tiktoken" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/96/4c/e7d641a8e51f6ef48920938e8961494b55095de6a0185de2b6624317d6c1/automated_interpretability-0.0.26.tar.gz", hash = "sha256:2777d36224b7210133f036c7c71a843ae524a61c2bd381337bc9dbc8a60c6f64", size = 75828, upload-time = "2026-12-21T23:26:50.342Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/14/26/db9c4d59888973ef9f60682c92dfb68e0cc2824123642a7011a38f3f4ea0/automated_interpretability-0.0.27.tar.gz", hash = "sha256:3d26a6ebfea4b62616cde5b3ffe85b9961d13e6c98a7a72c8a6b15bf0fd36cc7", size = 77123, upload-time = "2026-12-22T21:32:41.903Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f3/10/1c61be9ba7eecdde2c6911ec86ac82cf072640f25b68621fcc1991b5303f/automated_interpretability-0.0.26-py3-none-any.whl", hash = "sha256:4f9a5075a8be0e4d2c9e3f9a20f3604035241b54d3eb1eadb9427a4768d8905d", size = 87221, upload-time = "2026-12-21T23:26:49.439Z" },
+    { url = "https://files.pythonhosted.org/packages/5c/f5/1ef3c9d4ef337bb984abbb8e43d6eb5ab9c6ea6937dff0caf3afd95ddd72/automated_interpretability-0.0.27-py3-none-any.whl", hash = "sha256:27e5d8aeca1be565c59d94336be7cc6d420d872eb3ca8b25c1c97012b0e04bff", size = 88555, upload-time = "2026-12-22T21:32:42.957Z" },
 ]
 
 [[package]]
@@ -3321,7 +3321,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "automated-interpretability", marker = "extra == 'neuronpedia'", specifier = ">=0.0.26,<0.1" },
+    { name = "automated-interpretability", marker = "extra == 'neuronpedia'", specifier = ">=0.0.27,<0.1" },
     { name = "boto3", marker = "extra == 'neuronpedia'", specifier = ">=1.34,<2" },
     { name = "dataclasses-json", specifier = ">=0.6.4,<0.7" },
     { name = "datasets", specifier = ">=3.0.0,<4" },

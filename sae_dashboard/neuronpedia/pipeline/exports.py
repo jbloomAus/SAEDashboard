@@ -7,6 +7,7 @@ A source directory looks like::
         features/batch-N.jsonl.gz
         activations/batch-N.jsonl.gz
         explanations/batch-N.jsonl.gz          (written by auto-interp)
+        explanation-scores/batch-N.jsonl.gz    (written by scoring, optional)
         token-lists/*.jsonl.gz                 (optional)
         manifest.json                          (written by this pipeline)
 """

@@ -17,6 +17,7 @@ from sae_dashboard.neuronpedia.pipeline.db_import import (
     import_source,
 )
 from sae_dashboard.neuronpedia.pipeline.finalize import finalize_model
+from sae_dashboard.neuronpedia.pipeline.scoring import Score, ScoreJob, run_scoring
 from tests.pipeline_fixtures import CREATOR_ID, MODEL_ID, make_spec, write_fake_export
 
 DB_URL = os.environ.get("NP_PIPELINE_TEST_DB_URL")
@@ -182,3 +183,63 @@ def test_explanations_alone(tmp_path, conn) -> None:  # type: ignore[no-untyped-
     )
     assert res.counts["explanations"]["inserted"] == 4
     assert _count(conn, "Explanation") == 4
+
+
+def test_scores(tmp_path, conn) -> None:  # type: ignore[no-untyped-def]
+    assert DB_URL is not None
+    exports = str(tmp_path)
+    source_dir = write_fake_export(exports, n_features=4)
+    spec = make_spec(exports)
+    (ref,) = spec.source_refs()
+    run_autointerp(spec, ref, explain_fn=_explain, log=lambda _: None)
+    _seed_explainer(conn)
+
+    async def score(job: ScoreJob) -> Score:
+        return Score(0.75, 900, {"score": 3.0, "examples": []})
+
+    run_scoring(spec, ref, score_fn=score, log=lambda _: None)
+    write = ImportOptions(write=True)
+    with pytest.raises(MissingReferenceError, match="ExplanationScoreType"):
+        import_source(source_dir, DB_URL, ImportOptions(), log=print)
+    with conn.cursor() as cur:
+        cur.execute(
+            'INSERT INTO "ExplanationScoreType" (name, "displayName", description, '
+            '"creatorName", "creatorId") VALUES (%s, %s, %s, %s, %s)',
+            ("jev_score-1_16", "t", "t", "t", CREATOR_ID),
+        )
+        cur.execute(
+            'INSERT INTO "ExplanationScoreModel" (name, "displayName", description, '
+            '"creatorName") VALUES (%s, %s, %s, %s)',
+            ("jev-1.16.0", "m", "m", "m"),
+        )
+    conn.commit()
+    try:
+        # A dry run checks the scores of the explanations it inserted.
+        dry = import_source(source_dir, DB_URL, ImportOptions(), log=print)
+        assert dry.counts["explanation-scores"]["inserted"] == 4
+
+        # Scores without their explanation in the database are skipped.
+        parts = ("metadata", "features", "activations", "explanation-scores")
+        alone = import_source(
+            source_dir, DB_URL, ImportOptions(write=True, parts=parts), log=print
+        )
+        assert alone.counts["explanation-scores"] == {"rows": 0, "inserted": 0}
+
+        res = import_source(source_dir, DB_URL, write, log=print)
+        assert res.counts["explanation-scores"] == {"rows": 4, "inserted": 4}
+        with conn.cursor() as cur:
+            cur.execute('SELECT value, "jsonDetails" FROM "ExplanationScore"')
+            rows = cur.fetchall()
+            assert len(rows) == 4 and rows[0][0] == 0.75
+            assert '"score": 3.0' in rows[0][1]
+            # as if the webapp had made them, with ids of its own
+            cur.execute("UPDATE \"ExplanationScore\" SET id = 'web-' || id")
+        conn.commit()
+        again = import_source(source_dir, DB_URL, write, log=print)
+        assert again.counts["explanation-scores"]["inserted"] == 0
+    finally:
+        conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute('DELETE FROM "ExplanationScoreType"')
+            cur.execute('DELETE FROM "ExplanationScoreModel"')
+        conn.commit()

@@ -1,8 +1,9 @@
 # Example run spec for: python -m sae_dashboard.neuronpedia.pipeline <command> spec.yaml
-# Commands: status, generate, autointerp, validate, upload, import, finalize, run.
+# Commands: status, generate, autointerp, score, validate, upload, import, finalize, run.
 # upload, import and finalize are dry runs unless you pass --write.
 # Secrets come from the environment or a .env file next to this spec:
 #   OPENROUTER_API_KEY (explainer), OPENAI_API_KEY (embeddings),
+#   TYPESAFE_API_KEY (scoring, if enabled),
 #   POSTGRES_URL_NON_POOLING (database, used by import and finalize).
 # S3 credentials come from your usual AWS setup (AWS_PROFILE, ~/.aws).
 
@@ -78,6 +79,14 @@ autointerp:
   # explainer_type: np_max-act-logits   # default: picked by layer depth
   concurrency: 256
   min_coverage: 0.98              # validate fails below this
+
+# Rate each explanation against its top activations with Jev (jev_score-1_16),
+# one request each. Off by default.
+# scoring:
+#   enabled: true
+#   requests_per_second: 80         # your TypeSafe limits; they cap one run
+#   tokens_per_second: 100000
+#   store_examples: false           # true keeps the example texts, ~10 KB per score
 
 destinations:
   exports_dir: /data/exports

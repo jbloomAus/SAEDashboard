@@ -223,7 +223,7 @@ class _Job:
     activations: List[Dict[str, Any]]
 
 
-def _negative_peaks(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def negative_peaks(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The rows with a negative activation, sign flipped, so the most negative
     token reads as the strongest.
 
@@ -269,7 +269,7 @@ def _select_activations(
         seen.add(text)
         unique.append(row)
     if settings.activation_mode == "bottom":
-        unique = _negative_peaks(unique)
+        unique = negative_peaks(unique)
     unique.sort(key=lambda r: r["maxValue"], reverse=True)
     return unique[: settings.max_top_activations]
 

@@ -2,8 +2,9 @@
 
 This does what the webapp's ``/api/admin/import`` route does, without running
 the webapp: release, model, source set and source rows (each created only if it
-is missing), then features (``Neuron``), activations, explanations and token
-lists. Rows that are already there are skipped, unless ``update_features`` asks
+is missing), then features (``Neuron``), activations, explanations, explanation
+scores and token lists. A score is skipped when its explanation is not in the
+database or already has one of the same type and model. Rows that are already there are skipped, unless ``update_features`` asks
 for feature rows to be replaced (for example after a change to how logit tables
 are computed).
 
@@ -47,6 +48,7 @@ DATA = (
     ("features", "Neuron"),
     ("activations", "Activation"),
     ("explanations", "Explanation"),
+    ("explanation-scores", "ExplanationScore"),
     ("token-lists", "NeuronTokenList"),
 )
 PARTS = ("metadata",) + tuple(folder for folder, _ in DATA)
@@ -57,6 +59,7 @@ DEFAULT_BATCH_ROWS = {
     "features": 2000,
     "activations": 2000,
     "explanations": 10000,
+    "explanation-scores": 10000,
     "token-lists": 2000,
 }
 
@@ -189,14 +192,20 @@ def _rows(path: str) -> Iterator[Dict[str, Any]]:
 
 
 class MissingReferenceError(RuntimeError):
-    """Rows name an explanation type or explainer model the database lacks."""
+    """Rows name a type or model that the database lacks."""
 
 
-# Explanation column -> lookup table that must already hold the value
-EXPLANATION_LOOKUPS = (
-    ("typeName", "ExplanationType"),
-    ("explanationModelName", "ExplanationModelType"),
-)
+# table -> (column, lookup table that must already hold its value)
+LOOKUPS = {
+    "Explanation": (
+        ("typeName", "ExplanationType"),
+        ("explanationModelName", "ExplanationModelType"),
+    ),
+    "ExplanationScore": (
+        ("explanationScoreTypeName", "ExplanationScoreType"),
+        ("explanationScoreModelName", "ExplanationScoreModel"),
+    ),
+}
 
 
 class _Loader:
@@ -214,10 +223,10 @@ class _Loader:
             self.schemas[table] = table_columns(self.conn, table)
         return self.schemas[table]
 
-    def check_lookups(self, rows: List[Dict[str, Any]]) -> None:
-        """Fail with a clear message, before inserting, when explanations name a
-        type or explainer model that has no row in its lookup table."""
-        for column, table in EXPLANATION_LOOKUPS:
+    def check_lookups(self, target: str, rows: List[Dict[str, Any]]) -> None:
+        """Fail with a clear message, before inserting, when explanations or
+        scores name a type or model that has no row in its lookup table."""
+        for column, table in LOOKUPS[target]:
             known = self.known.setdefault(table, set())
             wanted = {str(r[column]) for r in rows if r.get(column)} - known
             if not wanted:
@@ -233,8 +242,36 @@ class _Loader:
             if missing:
                 raise MissingReferenceError(
                     f"{table} has no row named {missing}. Add it (for example in the "
-                    f"webapp admin) before importing these explanations."
+                    f"webapp admin) before importing these rows."
                 )
+
+    def importable_scores(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """The scores whose explanation is in the database (the foreign key needs
+        it) and has no score of the same type and model yet. The webapp allows
+        one of each, but its scores have ids of their own, so the primary key
+        does not catch them."""
+        with self.conn.cursor() as cur:
+            ids = [str(r["explanationId"]) for r in rows]
+            cur.execute('SELECT id FROM "Explanation" WHERE id = ANY(%s)', (ids,))
+            found = {r[0] for r in cur.fetchall()}
+            cur.execute(
+                'SELECT "explanationId", "explanationScoreTypeName", '
+                '"explanationScoreModelName" FROM "ExplanationScore" '
+                'WHERE "explanationId" = ANY(%s)',
+                (ids,),
+            )
+            scored = set(cur.fetchall())
+        return [
+            r
+            for r in rows
+            if r["explanationId"] in found
+            and (
+                r["explanationId"],
+                r["explanationScoreTypeName"],
+                r["explanationScoreModelName"],
+            )
+            not in scored
+        ]
 
     def insert(
         self,
@@ -357,10 +394,20 @@ def _load_part(
     result: ImportResult,
 ) -> Optional[Set[Tuple[str, str]]]:
     """Insert one kind of row from its files. A dry run inserts one batch
-    (but still checks every explanation's type and explainer model). Returns
+    (but still checks the type and model of every explanation and score). Returns
     the sample of feature keys for later parts."""
     batch: List[Dict[str, Any]] = []
     done_one = False
+    skipped = 0
+
+    def insert(rows: List[Dict[str, Any]]) -> None:
+        nonlocal skipped
+        if table == "ExplanationScore":
+            kept = loader.importable_scores(rows)
+            skipped += len(rows) - len(kept)
+            rows = kept
+        result.add(folder, len(rows), loader.insert(table, rows, key))
+
     for path in files:
         for row in _rows(path):
             if table == "Explanation":
@@ -369,7 +416,8 @@ def _load_part(
                     and row.get("typeName") != opts.explanation_type
                 ):
                     continue
-                loader.check_lookups([row])
+            if table in LOOKUPS:
+                loader.check_lookups(table, [row])
             if done_one:
                 continue
             row = normalize_row(folder, row, opts.is_neurons)
@@ -382,18 +430,22 @@ def _load_part(
                 continue
             batch.append(row)
             if len(batch) >= size:
-                result.add(folder, len(batch), loader.insert(table, batch, key))
+                insert(batch)
                 if not opts.write:
                     done_one = True
                     if table == "Neuron":
                         sample = {(str(r["layer"]), str(r["index"])) for r in batch}
                 batch = []
-        if done_one and table != "Explanation":
+        if done_one and table not in LOOKUPS:
             break
     if batch:
-        result.add(folder, len(batch), loader.insert(table, batch, key))
+        insert(batch)
         if not opts.write and table == "Neuron":
             sample = {(str(r["layer"]), str(r["index"])) for r in batch}
+    if skipped and opts.write:
+        loader.log(
+            f"{table}: skipped {skipped} (already scored, or explanation not in the database)"
+        )
     return sample
 
 
