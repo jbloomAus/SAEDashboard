@@ -62,6 +62,8 @@ PROVIDER_URLS = {
 PROVIDER_KEY_ENVS = {"openai": "OPENAI_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
 
 FAILED_FILE = "failed_explanation_indexes.txt"
+NEGATIVE_POLE = "NEGATIVE"
+# Negative explanations used to be marked with this suffix instead of a pole.
 NEGATIVE_SUFFIX = " (negative activations)"
 
 # Tokenizer artifacts replaced before the explainer sees the text.
@@ -161,6 +163,15 @@ def total_layers_for(spec: ReleaseSpec, source_dir: str) -> Optional[int]:
     return None
 
 
+def is_negative_explanation(row: Dict[str, Any]) -> bool:
+    """True for an explanation of a feature's negative activations: marked by
+    its pole, or by the description suffix in files written before the pole."""
+    pole = row.get("pole")
+    if pole:
+        return pole == NEGATIVE_POLE
+    return str(row.get("description", "")).endswith(NEGATIVE_SUFFIX)
+
+
 def existing_explanations(
     explanations_dir: str, type_name: str, model_label: str, mode: str
 ) -> Set[str]:
@@ -173,7 +184,7 @@ def existing_explanations(
                 continue
             if row.get("explanationModelName") != model_label:
                 continue
-            if str(row.get("description", "")).endswith(NEGATIVE_SUFFIX) != negative:
+            if is_negative_explanation(row) != negative:
                 continue
             done.add(str(row["index"]))
     return done
@@ -212,12 +223,36 @@ class _Job:
     activations: List[Dict[str, Any]]
 
 
+def _negative_peaks(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The rows with a negative activation, sign flipped, so the most negative
+    token reads as the strongest.
+
+    neuron_v2 exports mark each row's side in ``dataSource``, and a "bottom"
+    row's ``maxValue`` is its negative peak. That peak is used as is: the values
+    around it can be lower on tokens that were not routed to a MoE expert. In
+    other exports ``maxValue`` is the highest value, so the peak is the lowest
+    of ``values``."""
+    signed = any(row.get("dataSource") in ("top", "bottom") for row in rows)
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        if signed:
+            peak = row["maxValue"] if row.get("dataSource") == "bottom" else 0
+        else:
+            peak = min(row["values"], default=0)
+        if peak < 0:
+            row = dict(row)
+            row["values"] = [-v for v in row["values"]]
+            row["maxValue"] = -peak
+            out.append(row)
+    return out
+
+
 def _select_activations(
     rows: List[Dict[str, Any]], settings: AutoInterpSettings
 ) -> List[Dict[str, Any]]:
     """Drop repeated texts (within this feature only: other features may use
-    the same prompt), then keep the strongest N (or weakest N in bottom
-    mode, negated so the explainer reads them as strong)."""
+    the same prompt), then keep the strongest N (in bottom mode, the N most
+    negative, negated so the explainer reads them as strong)."""
     seen: Set[str] = set()
     unique: List[Dict[str, Any]] = []
     n_skip = settings.ignore_first_n_tokens
@@ -234,15 +269,7 @@ def _select_activations(
         seen.add(text)
         unique.append(row)
     if settings.activation_mode == "bottom":
-        unique.sort(key=lambda r: r["maxValue"])
-        picked = unique[: settings.max_top_activations]
-        out: List[Dict[str, Any]] = []
-        for row in picked:
-            row = dict(row)
-            row["values"] = [-v for v in row["values"]]
-            row["maxValue"] = -row["maxValue"]
-            out.append(row)
-        return out
+        unique = _negative_peaks(unique)
     unique.sort(key=lambda r: r["maxValue"], reverse=True)
     return unique[: settings.max_top_activations]
 
@@ -289,9 +316,7 @@ def iter_jobs(
                 return
 
 
-def finish_explanation(
-    raw: str, job: _Job, settings: AutoInterpSettings
-) -> Optional[str]:
+def finish_explanation(raw: str, job: _Job) -> Optional[str]:
     """Clean the explainer's answer. Vague answers become the top token, as
     the original script did. None means the feature failed."""
     text = raw.strip()
@@ -310,8 +335,6 @@ def finish_explanation(
         text = clean_token(top["tokens"][values.index(max(values))]).strip()
         if not text:
             return None
-    if settings.activation_mode == "bottom":
-        text += NEGATIVE_SUFFIX
     return text
 
 
@@ -377,6 +400,12 @@ def make_explain_fn(settings: AutoInterpSettings, type_name: str) -> ExplainFn:
         "python-code",
     )
 
+    # The tokens this side of the feature promotes. Bottom mode negates the
+    # activations, which swaps the promoted and suppressed tokens. An export made
+    # with activation_sign=-1 already has both negated: it is explained in top
+    # mode, from its own pos_str.
+    logits_key = "neg_str" if settings.activation_mode == "bottom" else "pos_str"
+
     async def explain(
         activations: List[Dict[str, Any]], feature: Dict[str, Any]
     ) -> str:
@@ -404,7 +433,7 @@ def make_explain_fn(settings: AutoInterpSettings, type_name: str) -> ExplainFn:
             kwargs["max_activation"] = calculate_max_activation(records)
         if uses_logits:
             kwargs["top_positive_logits"] = [
-                clean_token(t) for t in feature.get("pos_str", [])
+                clean_token(t) for t in feature.get(logits_key) or []
             ]
         explanations = await explainer.generate_explanations(**kwargs)
         if not explanations:
@@ -526,7 +555,7 @@ async def _run_pass(
                     explain(job.activations, job.feature),
                     timeout=settings.timeout_seconds,
                 )
-                text = finish_explanation(raw, job, settings)
+                text = finish_explanation(raw, job)
                 if text is None:
                     failed.append(idx)
                 else:
@@ -601,7 +630,7 @@ def run_autointerp(
         model_id = str(top.get("modelId") or job.feature["modelId"])
         layer = str(top.get("layer") or job.feature["layer"])
         index = str(job.feature["index"])
-        return {
+        row = {
             "id": explanation_id(model_id, layer, index, type_name, model_label, mode),
             "modelId": model_id,
             "layer": layer,
@@ -612,6 +641,10 @@ def run_autointerp(
             "explanationModelName": model_label,
             "createdAt": created_at,
         }
+        if mode == "bottom":
+            row["pole"] = NEGATIVE_POLE
+            row["aspect"] = "ACTIVATION"
+        return row
 
     start = time.time()
 

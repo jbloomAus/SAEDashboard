@@ -12,8 +12,10 @@ from sae_dashboard.neuronpedia.pipeline.exports import (
     batch_files,
     iter_jsonl_gz,
     read_manifest,
+    write_jsonl_gz,
 )
 from sae_dashboard.neuronpedia.pipeline.spec import AutoInterpSettings, SpecError
+from sae_dashboard.neuronpedia.pipeline.validate import validate_source
 from tests.pipeline_fixtures import SOURCE_ID, make_spec, write_fake_export
 
 
@@ -128,21 +130,116 @@ def test_vague_answer_falls_back_to_top_token(tmp_path) -> None:  # type: ignore
     assert row["description"] == "word0"
 
 
-def test_bottom_mode(tmp_path) -> None:  # type: ignore[no-untyped-def]
-    exports = str(tmp_path)
-    source_dir = write_fake_export(exports, n_features=1)
-    spec = make_spec(exports, activation_mode="bottom")
+def _rewrite_activations(source_dir: str, rows: List[Dict[str, Any]]) -> None:
+    """Replace the export's activations with ``rows`` (merged onto a real row)."""
+    paths = batch_files(os.path.join(source_dir, "activations"))
+    base = next(iter(iter_jsonl_gz(paths[0])))
+    write_jsonl_gz(paths[0], [{**base, "id": f"a{i}", **r} for i, r in enumerate(rows)])
+
+
+def _run_bottom(exports: str, **settings: Any) -> List[Dict[str, Any]]:
+    """Run bottom mode and return the activation rows the explainer was given."""
+    spec = make_spec(exports, activation_mode="bottom", **settings)
     (ref,) = spec.source_refs()
-    seen: List[float] = []
+    seen: List[Dict[str, Any]] = []
 
     async def explain(acts: List[Dict[str, Any]], feature: Dict[str, Any]) -> str:
-        seen.extend(a["maxValue"] for a in acts)
-        return "negative thing"
+        seen.extend(acts)
+        return "negative thing."
 
     run_autointerp(spec, ref, explain_fn=explain, log=lambda _: None)
-    assert all(v <= 0 for v in seen)
+    return seen
+
+
+def test_bottom_mode_picks_the_most_negative_values(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """maxValue is the highest value here, so it must not decide the order."""
+    exports = str(tmp_path)
+    source_dir = write_fake_export(exports, n_features=1)
+    _rewrite_activations(
+        source_dir,
+        [
+            {"tokens": ["a", "b"], "values": [0.1, -1.0], "maxValue": 0.1},
+            {"tokens": ["c", "d"], "values": [-9.0, 5.0], "maxValue": 5.0},
+            {"tokens": ["e", "f"], "values": [0.0, 2.0], "maxValue": 2.0},
+            {"tokens": ["g", "h"], "values": [-3.0, 0.2], "maxValue": 0.2},
+        ],
+    )
+    seen = _run_bottom(exports, max_top_activations=2)
+    assert [a["tokens"][0] for a in seen] == ["c", "g"]
+    assert [a["maxValue"] for a in seen] == [9.0, 3.0]
+    assert seen[0]["values"] == [9.0, -5.0]
     (row,) = _explanations(source_dir)
-    assert row["description"] == "negative thing (negative activations)"
+    assert row["description"] == "negative thing"
+    assert row["pole"] == "NEGATIVE" and row["aspect"] == "ACTIVATION"
+
+
+def test_bottom_mode_uses_the_recorded_peak_of_neuron_exports(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """neuron_v2 rows hold the negative peak in maxValue; lower values around it
+    are on unrouted tokens, and "top" rows are never negative examples."""
+    exports = str(tmp_path)
+    source_dir = write_fake_export(exports, n_features=1)
+    _rewrite_activations(
+        source_dir,
+        [
+            {
+                "tokens": ["a", "b"],
+                "values": [4.0, -8.0],
+                "maxValue": 4.0,
+                "dataSource": "top",
+            },
+            {
+                "tokens": ["c", "d"],
+                "values": [-2.0, -7.0],
+                "maxValue": -2.0,
+                "dataSource": "bottom",
+            },
+            {
+                "tokens": ["e", "f"],
+                "values": [-3.0, 0.0],
+                "maxValue": -3.0,
+                "dataSource": "bottom",
+            },
+        ],
+    )
+    seen = _run_bottom(exports)
+    assert [(a["tokens"][0], a["maxValue"]) for a in seen] == [("e", 3.0), ("c", 2.0)]
+
+
+def test_bottom_mode_skips_features_without_negative_values(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    exports = str(tmp_path)
+    source_dir = write_fake_export(exports, n_features=2)
+    assert _run_bottom(exports) == []
+    assert _explanations(source_dir) == []
+    assert read_manifest(source_dir)["stages"]["autointerp"]["skipped_dead"] == 2
+
+
+def test_poles_resume_separately_and_have_their_own_ids(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    exports = str(tmp_path)
+    source_dir = write_fake_export(exports, n_features=1)
+    _rewrite_activations(
+        source_dir, [{"tokens": ["a", "b"], "values": [2.0, -1.0], "maxValue": 2.0}]
+    )
+    top = make_spec(exports)
+    (ref,) = top.source_refs()
+
+    async def explain(acts: List[Dict[str, Any]], feature: Dict[str, Any]) -> str:
+        return "x"
+
+    assert run_autointerp(top, ref, explain_fn=explain, log=lambda _: None).explained
+    assert len(_run_bottom(exports)) == 1  # the positive one does not count
+    assert _run_bottom(exports) == []  # the negative one does
+    positive, negative = _explanations(source_dir)
+    assert "pole" not in positive and negative["pole"] == "NEGATIVE"
+    assert positive["id"] != negative["id"]
+    assert validate_source(top, ref, log=lambda _: None).ok
+
+    # A file from before the pole was saved, marked only by the suffix.
+    path = batch_files(os.path.join(source_dir, "explanations"))[-1]
+    del negative["pole"], negative["aspect"]
+    negative["description"] += " (negative activations)"
+    write_jsonl_gz(path, [negative])
+    assert _run_bottom(exports) == []
+    assert validate_source(top, ref, log=lambda _: None).ok
 
 
 def test_embeddings_are_attached(tmp_path) -> None:  # type: ignore[no-untyped-def]
@@ -161,10 +258,11 @@ def test_embeddings_are_attached(tmp_path) -> None:  # type: ignore[no-untyped-d
     assert all(r["embedding"] == [0.5, 0.25] for r in _explanations(source_dir))
 
 
+@pytest.mark.parametrize("activation_mode", ["top", "bottom"])
 @pytest.mark.parametrize(
     "explainer_type", ["np_acts-logits-general", "np_max-act-logits", "np_max-act"]
 )
-def test_real_explainer_offline(tmp_path, monkeypatch, explainer_type) -> None:  # type: ignore[no-untyped-def]
+def test_real_explainer_offline(tmp_path, monkeypatch, explainer_type, activation_mode) -> None:  # type: ignore[no-untyped-def]
     """Drive automated-interpretability's explainers with the HTTP call stubbed."""
     pytest.importorskip("neuron_explainer")
     from neuron_explainer.api_client import ApiClient
@@ -186,7 +284,19 @@ def test_real_explainer_offline(tmp_path, monkeypatch, explainer_type) -> None: 
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     exports = str(tmp_path)
     source_dir = write_fake_export(exports, n_features=2)
-    spec = make_spec(exports, explainer_type=explainer_type)
+    if activation_mode == "bottom":
+        for path in batch_files(os.path.join(source_dir, "activations")):
+            rows = list(iter_jsonl_gz(path))
+            for r in rows:
+                r["values"] = [-v for v in r["values"]]
+                r["maxValue"] = max(r["values"])
+            write_jsonl_gz(path, rows)
+    for path in batch_files(os.path.join(source_dir, "features")):
+        rows = [{**r, "neg_str": ["Ġfish"]} for r in iter_jsonl_gz(path)]
+        write_jsonl_gz(path, rows)
+    spec = make_spec(
+        exports, explainer_type=explainer_type, activation_mode=activation_mode
+    )
     (ref,) = spec.source_refs()
     result = run_autointerp(spec, ref, log=lambda _: None)
     assert result.failed == [] and result.explained == 2
@@ -196,7 +306,9 @@ def test_real_explainer_offline(tmp_path, monkeypatch, explainer_type) -> None: 
     prompt = " ".join(str(m["messages"]) for m in sent)
     assert "word1" in prompt  # the activation text reached the prompt
     if explainer_type != "np_max-act":
-        assert "cat" in prompt  # top logits reached the prompt
+        # the logits this side promotes reached the prompt, the others did not
+        assert ("cat" in prompt) == (activation_mode == "top")
+        assert ("fish" in prompt) == (activation_mode == "bottom")
 
 
 def test_missing_api_key_is_a_clear_error(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]

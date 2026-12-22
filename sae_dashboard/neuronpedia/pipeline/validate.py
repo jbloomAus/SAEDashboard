@@ -20,7 +20,10 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Set, Tuple
 
-from sae_dashboard.neuronpedia.pipeline.autointerp import NEGATIVE_SUFFIX, is_too_sparse
+from sae_dashboard.neuronpedia.pipeline.autointerp import (
+    is_negative_explanation,
+    is_too_sparse,
+)
 from sae_dashboard.neuronpedia.pipeline.exports import (
     METADATA_FILES,
     batch_files,
@@ -165,12 +168,11 @@ def _check_explanations(
     for path in batch_files(os.path.join(source_dir, "explanations")):
         for row in iter_jsonl_gz(path):
             idx = str(row["index"])
-            negative = str(row.get("description", "")).endswith(NEGATIVE_SUFFIX)
             key = (
                 idx,
                 str(row.get("typeName")),
                 str(row.get("explanationModelName")),
-                negative,
+                is_negative_explanation(row),
             )
             keys[key] += 1
             explained.add(idx)
