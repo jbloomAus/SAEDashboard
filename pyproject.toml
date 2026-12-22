@@ -1,6 +1,6 @@
 [project]
 name = "sae-dashboard"
-version = "1.4.0"
+version = "1.5.0"
 description = "Open-source SAE visualizer, based on Anthropic's published visualizer. Forked / Detached from sae_vis."
 authors = [
     { name = "Callum McDougall", email = "cal.s.mcdougall@gmail.com" },

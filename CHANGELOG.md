@@ -1,5 +1,39 @@
 # CHANGELOG
 
+## v1.5.0 (2026-12-22)
+
+### Feature
+
+* feat: Neuronpedia release pipeline, neuron_v2, and a switch to uv
+
+One spec and one command take SAEs or model neurons to Neuronpedia:
+python -m sae_dashboard.neuronpedia.pipeline {status,run,generate,
+autointerp,validate,upload,import,finalize} spec.yaml. See &#34;Releasing to
+Neuronpedia&#34; in the README and pipeline/example-spec.yaml.
+
+- generate: SAE sources run neuronpedia-runner with settings from the spec
+  and export straight into the pipeline layout, with a real Model row
+  (layers, width, neurons per layer read from the loaded model). Neuron
+  sources run neuron_v2 over all the set&#39;s layers in one pass.
+- autointerp: resumable explanations and embeddings, with deterministic ids
+  so reruns never duplicate rows.
+- validate: files, explanation coverage and the Model row; upload and
+  import require it to pass.
+- upload: to S3, only adding or replacing files under the source&#39;s prefix
+  (replaces aws s3 sync --delete). Neuron sources also send their v2
+  dashboards to R2. Dry run unless --write.
+- import: COPY into a staging table, then insert; reruns leave existing
+  rows alone. --no-prewarm and --batch-rows for large databases. Dry run
+  unless --write.
+- finalize: Model row fields and the default source from the spec.
+- neuron_v2: v2-format neuron dashboards for every MLP neuron or MoE expert
+  unit over a fixed corpus (tokens, run, merge, records, export, upload).
+- Build: Poetry replaced by uv (PEP 621 pyproject, uv.lock, CI, Makefile,
+  Dockerfile). New neuronpedia extra: pyyaml, psycopg, boto3, openai and
+  automated-interpretability (0.0.26, no numpy&lt;2 cap).
+
+Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt; ([`94c4a74`](https://github.com/jbloomAus/SAEDashboard/commit/94c4a74fb25da2da3a80392c100747109bd0f728))
+
 ## v1.4.0 (2026-12-21)
 
 ### Feature
