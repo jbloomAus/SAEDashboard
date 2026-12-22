@@ -338,7 +338,68 @@ def finish_explanation(raw: str, job: _Job) -> Optional[str]:
     return text
 
 
-def make_explain_fn(settings: AutoInterpSettings, type_name: str) -> ExplainFn:
+class SharedHttp:
+    """One pooled HTTP client per event loop, so requests reuse keep-alive
+    connections instead of a new connection and TLS handshake for each one
+    (the explainer client opens a fresh httpx.AsyncClient per request)."""
+
+    def __init__(self, max_connections: int, transport: Any = None):
+        self.max_connections = max_connections
+        self.transport = transport
+        self._client: Any = None
+        self._loop: Any = None
+
+    def get(self) -> Any:
+        import httpx
+
+        loop = asyncio.get_running_loop()
+        if self._client is None or self._loop is not loop:
+            self._client = httpx.AsyncClient(
+                limits=httpx.Limits(
+                    max_connections=self.max_connections,
+                    max_keepalive_connections=self.max_connections,
+                    keepalive_expiry=30.0,
+                ),
+                transport=self.transport,
+            )
+            self._loop = loop
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and self._loop is asyncio.get_running_loop():
+            await self._client.aclose()
+        self._client = None
+        self._loop = None
+
+
+async def _post(
+    client: Any,
+    http: Any,
+    timeout_seconds: Optional[float] = None,
+    json_mode: Optional[bool] = False,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """What neuron_explainer's ApiClient.make_request sends, on a shared client."""
+    key = client.override_api_key or os.getenv("OPENAI_API_KEY")
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
+    url = client.base_api_url + (
+        "/chat/completions" if "messages" in kwargs else "/completions"
+    )
+    kwargs["model"] = client.model_name
+    if json_mode:
+        kwargs["response_format"] = {"type": "json_object"}
+    if "max_tokens" in kwargs and "messages" in kwargs:
+        kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
+    response = await http.post(
+        url, headers=headers, json=kwargs, timeout=timeout_seconds
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def make_explain_fn(
+    settings: AutoInterpSettings, type_name: str, http_transport: Any = None
+) -> ExplainFn:
     """An explain function backed by automated-interpretability's explainers."""
     try:
         from neuron_explainer.activations.activation_records import (
@@ -394,6 +455,21 @@ def make_explain_fn(settings: AutoInterpSettings, type_name: str) -> ExplainFn:
         base_api_url=base_url,
         override_api_key=api_key,
     )
+    # Send the explainer's requests on one pooled client, with its own retry rule.
+    from neuron_explainer.api_client import exponential_backoff, is_api_error
+
+    # (Only the library's own make_request is replaced; a stubbed one is kept.)
+    client = explainer.client
+    shared: Optional[SharedHttp] = None
+    if getattr(type(client).make_request, "__wrapped__", None) is not None:
+        pool = SharedHttp(settings.concurrency + 16, transport=http_transport)
+        shared = pool
+
+        @exponential_backoff(retry_on=is_api_error)
+        async def make_request(**request: Any) -> Dict[str, Any]:
+            return await _post(client, pool.get(), **request)
+
+        client.make_request = make_request
     uses_logits = type_name in (
         "np_acts-logits-general",
         "np_max-act-logits",
@@ -443,6 +519,8 @@ def make_explain_fn(settings: AutoInterpSettings, type_name: str) -> ExplainFn:
             raise RuntimeError(f"the explainer returned {type(first).__name__}")
         return first
 
+    # run_autointerp closes the pooled client when its event loop ends
+    setattr(explain, "http", shared)
     return explain
 
 
@@ -666,7 +744,15 @@ def run_autointerp(
             failed = sorted(set(again + writer.failed))
         return failed
 
-    result.failed = asyncio.run(main())
+    async def run_and_close() -> List[str]:
+        try:
+            return await main()
+        finally:
+            http = getattr(explain, "http", None)
+            if http is not None:
+                await http.aclose()
+
+    result.failed = asyncio.run(run_and_close())
     result.seconds = time.time() - start
     with open(os.path.join(explanations_dir, FAILED_FILE), "w") as f:
         f.writelines(f"{i}\n" for i in result.failed)

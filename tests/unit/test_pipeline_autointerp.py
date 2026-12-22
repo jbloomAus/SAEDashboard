@@ -341,3 +341,85 @@ def test_shared_prompts_and_rounded_frac_nonzero(tmp_path) -> None:  # type: ign
     assert seen == {"0": 3, "1": 3, "3": 3}
     assert result.skipped_sparse == 1
     assert sorted(r["index"] for r in _explanations(source_dir)) == ["0", "1", "3"]
+
+
+def test_requests_share_one_pooled_client(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    pytest.importorskip("neuron_explainer")
+    import json as _json
+
+    import httpx
+
+    from sae_dashboard.neuronpedia.pipeline import autointerp as ai
+
+    bodies: List[Dict[str, Any]] = []
+    headers: List[str] = []
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(_json.loads(request.content))
+        headers.append(request.headers["authorization"])
+        assert str(request.url) == "https://openrouter.ai/api/v1/chat/completions"
+        calls["n"] += 1
+        if calls["n"] == 1:  # the library's retry rule still applies
+            return httpx.Response(429, json={"error": {"message": "slow down"}})
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "cats."}}]}
+        )
+
+    made: List[Any] = []
+    closed: List[bool] = []
+
+    class Pooled(ai.SharedHttp):
+        def __init__(self, max_connections: int, transport: Any = None):
+            super().__init__(max_connections, transport=httpx.MockTransport(handler))
+            made.append(self)
+
+        def get(self) -> Any:
+            client = super().get()
+            made.append(client)
+            return client
+
+        async def aclose(self) -> None:
+            closed.append(self._client is not None)
+            await super().aclose()
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(ai, "SharedHttp", Pooled)
+    monkeypatch.setattr("neuron_explainer.api_client.asyncio.sleep", no_sleep)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    exports = str(tmp_path)
+    write_fake_export(exports, n_features=4)
+    spec = make_spec(exports, explainer_type="np_acts-logits-general")
+    (ref,) = spec.source_refs()
+    result = ai.run_autointerp(spec, ref, log=lambda _: None)
+    assert result.explained == 4 and result.failed == []
+    pools = [m for m in made if isinstance(m, Pooled)]
+    clients = {id(m) for m in made if not isinstance(m, Pooled)}
+    assert len(pools) == 1 and len(clients) == 1  # one client for every request
+    assert closed == [True]
+    assert len(bodies) == 5 and set(headers) == {"Bearer test-key"}
+    assert all("max_completion_tokens" in b and "max_tokens" not in b for b in bodies)
+    assert all(b["model"] == spec.autointerp.explainer_model for b in bodies)
+
+
+def test_shared_http_is_per_event_loop() -> None:
+    import asyncio
+
+    from sae_dashboard.neuronpedia.pipeline.autointerp import SharedHttp
+
+    shared = SharedHttp(4)
+
+    async def two() -> bool:
+        return shared.get() is shared.get()
+
+    assert asyncio.run(two())
+    first = shared._client
+
+    async def again() -> Any:
+        client = shared.get()
+        await shared.aclose()
+        return client
+
+    assert asyncio.run(again()) is not first
