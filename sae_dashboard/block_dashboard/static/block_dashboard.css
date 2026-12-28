@@ -262,3 +262,25 @@ button:hover, select:hover { border-color: var(--muted); }
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto !important; transition: none !important; }
 }
+
+#fit-tokens {
+  width: 15em;
+  font-family: var(--mono);
+}
+
+#n-centroids {
+  width: 3.5em;
+}
+
+#match-count.error {
+  color: #d1495b;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+#about code {
+  font-family: var(--mono);
+  font-size: 0.95em;
+}

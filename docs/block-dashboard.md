@@ -104,10 +104,63 @@ tokens, such as BOS and padding) never count as firings.
 | `blocks_per_file` | 1 | Blocks per data file (raise it for hosts that limit the number of files) |
 | `gzip` | `True` | Gzip the data files |
 | `title`, `metadata` | | Shown in the dashboard's header |
+| `views` | `{}` | Preset views per block, see below |
 
 Memory on the device grows with `len(blocks) * (n_points + n_top) * (B + 2 * context_half)`
 for the samples, plus `minibatch_size_prompts * seq_len * block_batch_size * B` per
 minibatch. The token ids are kept on the CPU.
+
+## Exploring a block in the viewer
+
+Beyond picking principal axes, colouring and lasso selection, the viewer has three tools for
+finding structure that the axes of all firings mix together.
+
+- **Tokens matching.** "Fit axes to → Tokens matching…" opens a box for a case-insensitive
+  regular expression. It is tested against each point's current token with surrounding
+  whitespace and the SentencePiece / byte-level BPE space markers (`▁`, `Ġ`) removed, so
+  `^may$` matches `" May"` and `"may"`. The principal axes are then refitted in the browser to
+  the matching points (a rotation of the stored coordinates, so distances are unchanged), and
+  "Show → Matching tokens" hides the other points. The box shows how many points match.
+- **Token centroids.** A large labelled marker at the mean position of each of the N most
+  frequent tokens among the shown points (N defaults to 12), in the same colours as
+  "Colour → Current token". Both group a token's variants (`" Nov"`, `"Nov"`, `"nov"`)
+  together, unless "Keep variants apart" is ticked.
+**Preset views.** The dashboard's author can give a block named views, which set those
+controls (and the axes) in one step:
+
+```python
+months = "^(jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sept?(ember)?|oct(ober)?|nov(ember)?|dec(ember)?)$"
+cfg = BlockDashboardConfig(
+    blocks=[404, 17, 9000],
+    views={
+        404: [
+            {
+                "name": "Months ring",
+                "fit_tokens": months,  # fit the axes to the month tokens
+                "axes": [2, 3],  # plot PC2 against PC3 (numbered from 1, as in the viewer)
+                "show": "matching",  # "all" (default), "sample", "top" or "matching"
+                "centroids": True,  # mark each month's mean position
+            }
+        ]
+    },
+)
+```
+
+Two axes give a 2D plot and three a 3D one; leaving `axes` out keeps PC1 to PC3. A block
+with views opens in its first one, and lists all of them in a "Views" menu, together with
+"Default". A view only sets the controls, which can all be changed afterwards. Views are
+checked when the config is made (keys, axis numbers, `show`, and that the expression
+compiles) and against the block size when the dashboard is built, and are stored in each
+block's container header (`"views"`), so they can also be added to a saved dashboard:
+
+```python
+data = BlockDashboardData.load("bsf_dashboard")
+data.blocks[404].views = [{"name": "Months ring", "fit_tokens": months, "axes": [2, 3]}]
+data.save("bsf_dashboard")
+```
+
+The expression runs in the browser, so keep to syntax that JavaScript and Python share
+(no inline flags such as `(?i)`, no `(?P<name>...)`).
 
 ## Output format
 
@@ -144,7 +197,7 @@ Each block's container holds, for its `n` points (top firings first, strongest f
 | `top_ctx_tokens`, `top_ctx_act` | `(n_top, 2 * top_context_half + 1)` | The same, with more context, for the top firings |
 
 and in its header: firing count, token count, the PCA centre, axes and variances, the
-histogram, and the logit tables.
+histogram, the logit tables, and the block's preset views, if any.
 
 ## Limitations
 

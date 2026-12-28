@@ -13,11 +13,14 @@
   const MAGIC = "BSFD";
   const FLAG_TOP = 1;
   const FLAG_SAMPLE = 2;
-  const N_TOKEN_COLOURS = 10;
+  const N_TOKEN_COLOURS = 10; // tokens coloured by "Colour: current token" (more with centroids)
   const TOKEN_COLOURS = [
     "#4e79a7", "#f28e2b", "#e15759", "#76b7b2", "#59a14f",
     "#edc948", "#b07aa1", "#ff9da7", "#9c755f", "#2f4b7c",
+    "#d37295", "#8cd17d", "#b6992d", "#499894", "#a0cbe8",
+    "#6a3d9a", "#ffbe7d", "#17becf", "#d4a6c8", "#5c3a21",
   ];
+  const MAX_CENTROIDS = TOKEN_COLOURS.length;
   const OTHER_COLOUR = "#a9afb7";
   const LASSO_CAP = 50;
   const HOVER_HALF = 6;
@@ -43,6 +46,13 @@
     basis: null, // axes the cloud is drawn in, see fitBasis()
     proj: null, // Float32Array (n * B): the points' coordinates along those axes
     lassoSel: [],
+    fitSrc: "", // the "Tokens matching" regular expression
+    match: new Uint8Array(0), // per point: 1 if its token matches fitSrc
+    nMatch: 0,
+    centroids: false,
+    nCentroids: 12,
+    splitVariants: false, // group tokens by exact string instead of the normalised one
+    fromView: false, // the controls were last set by one of the block's preset views
     plotReady: false,
   };
 
@@ -114,6 +124,22 @@
   function tokStr(id) {
     const s = S.vocab[id];
     return s === undefined || s === null ? `<${id}>` : s;
+  }
+
+  // A token string without surrounding whitespace or the space markers of SentencePiece (▁)
+  // and byte-level BPE (Ġ, Ċ): what "Tokens matching" tests.
+  const EDGE_SPACE = /^[\s\u2581\u0120\u010a]+|[\s\u2581\u0120\u010a]+$/g;
+  function stripTok(s) {
+    return s.replace(EDGE_SPACE, "");
+  }
+
+  // What tokens are grouped by for colours and centroids: " Nov", "Nov" and "nov" are one
+  // token unless "Keep variants apart" is ticked. Whitespace-only tokens keep their own key.
+  function tokKey(id) {
+    const s = tokStr(id);
+    if (S.splitVariants) return s;
+    const t = stripTok(s).toLowerCase();
+    return t === "" ? s : t;
   }
 
   // ------------------------------------------------------------- data loading
@@ -317,13 +343,11 @@
       S.pinned = -1;
       S.hovered = -1;
       const B = block.B;
-      S.pc = [0, Math.min(1, B - 1), Math.min(2, B - 1)];
       S.lassoSel = [];
-      setBasis("sample");
-      const mode = $("mode");
-      mode.querySelector('option[value="3d"]').disabled = B < 3;
-      if (B < 3) mode.value = "2d";
-      S.mode = mode.value;
+      $("mode").querySelector('option[value="3d"]').disabled = B < 3;
+      renderViews();
+      if ((block.h.views || []).length) applyView(0);
+      else applyView(-1, S.fromView);
       renderHead();
       renderBlockList();
       drawPlot();
@@ -434,18 +458,23 @@
   }
 
   // The axes to draw the cloud in. "sample" uses the stored axes (the principal axes of
-  // the uniform sample of all firings); "top" and "lasso" refit principal axes to the top
-  // activations or to the lasso selection, by PCA of their stored coordinates (which differ
-  // from the decoder contributions by a rotation only, so distances are unchanged).
+  // the uniform sample of all firings); "top", "lasso" and "tokens" refit principal axes to
+  // the top activations, to the lasso selection or to the points whose token matches the
+  // "Tokens matching" expression, by PCA of their stored coordinates (which differ from the
+  // decoder contributions by a rotation only, so distances are unchanged).
   function fitBasis(kind) {
     const b = S.block;
     const B = b.B;
-    if (kind === "sample") {
+    let sel = [];
+    if (kind === "top") sel = Array.from({ length: b.nTop }, (_, i) => i);
+    else if (kind === "lasso") sel = S.lassoSel;
+    else if (kind === "tokens") for (let i = 0; i < b.n; i++) if (S.match[i]) sel.push(i);
+    if (kind === "sample" || sel.length < 3) {
+      // Too few points to fit (only possible for "tokens"): keep the stored axes
       const axes = new Float64Array(B * B);
       for (let k = 0; k < B; k++) axes[k * B + k] = 1;
-      return { kind, axes, mean: new Float64Array(B), ratio: b.h.explained_variance_ratio, n: 0 };
+      return { kind, axes, mean: new Float64Array(B), ratio: b.h.explained_variance_ratio, n: sel.length, stored: true };
     }
-    const sel = kind === "top" ? Array.from({ length: b.nTop }, (_, i) => i) : S.lassoSel;
     const mean = new Float64Array(B);
     for (const i of sel) for (let c = 0; c < B; c++) mean[c] += b.coords[i * B + c] / sel.length;
     const cov = new Float64Array(B * B);
@@ -465,7 +494,7 @@
       if (dot < 0) for (let c = 0; c < B; c++) vectors[k * B + c] *= -1;
     }
     const total = values.reduce((x, y) => x + y, 0) || 1;
-    return { kind, axes: vectors, mean, ratio: values.map((x) => x / total), n: sel.length };
+    return { kind, axes: vectors, mean, ratio: values.map((x) => x / total), n: sel.length, stored: false };
   }
 
   function setBasis(kind) {
@@ -484,6 +513,95 @@
     S.proj = proj;
     $("fit").value = kind;
     fillPcSelects();
+    updateTokenBox();
+  }
+
+  // ------------------------------------------------------- tokens matching
+
+  // Tests every point's token against the "Tokens matching" expression (case-insensitive,
+  // on the token without surrounding whitespace). An empty expression matches every token.
+  function updateMatch() {
+    const b = S.block;
+    S.fitSrc = $("fit-tokens").value.trim();
+    let re = null;
+    try {
+      re = new RegExp(S.fitSrc, "i");
+    } catch (err) {
+      re = null;
+    }
+    const match = new Uint8Array(b.n);
+    let count = 0;
+    if (re) {
+      const half = (b.W - 1) / 2;
+      const seen = new Map();
+      for (let i = 0; i < b.n; i++) {
+        const t = b.ctxTok[i * b.W + half];
+        let hit = seen.get(t);
+        if (hit === undefined) {
+          hit = re.test(stripTok(tokStr(t)));
+          seen.set(t, hit);
+        }
+        if (hit) {
+          match[i] = 1;
+          count++;
+        }
+      }
+    }
+    S.match = match;
+    S.nMatch = count;
+    const el = $("match-count");
+    el.classList.toggle("error", !re);
+    if (!re) el.textContent = "invalid expression";
+    else if (!S.fitSrc) el.textContent = "every token matches";
+    else el.textContent = `${fmtInt(count)} of ${fmtInt(b.n)} points` + (count < 3 ? " (too few to fit)" : "");
+  }
+
+  // The expression box is shown while it is in use
+  function updateTokenBox() {
+    $("fit-tokens-label").hidden = !(S.basis && S.basis.kind === "tokens") && S.show !== "matching";
+  }
+
+  // --------------------------------------------------------- preset views
+
+  function renderViews() {
+    const views = S.block.h.views || [];
+    $("view-label").hidden = !views.length;
+    $("view").innerHTML = `<option value="">Default</option>` +
+      views.map((v, k) => `<option value="${k}">${esc(v.name)}</option>`).join("");
+  }
+
+  // Sets the controls to preset view k of the block, or to the defaults for k < 0 (all of
+  // them if `full`; otherwise fit and axes only, keeping the reader's other choices).
+  function applyView(k, full = true) {
+    const b = S.block;
+    const B = b.B;
+    const v = k >= 0 ? (b.h.views || [])[k] : null;
+    $("view").value = v ? String(k) : "";
+    if (v && v.fit_tokens !== undefined) $("fit-tokens").value = v.fit_tokens;
+    updateMatch();
+    const axes = v && v.axes ? v.axes.map((a) => Math.min(a, B) - 1) : [0, 1, 2].map((a) => Math.min(a, B - 1));
+    if (axes.length < 3) {
+      let z = 0;
+      while (axes.includes(z) && z < B - 1) z++;
+      axes.push(z);
+    }
+    S.pc = axes;
+    if (v || full) {
+      const mode = v && v.axes ? (v.axes.length === 3 ? "3d" : "2d") : "3d";
+      S.show = v ? v.show || "all" : "all";
+      S.centroids = v ? Boolean(v.centroids) : false;
+      $("mode").value = mode;
+      $("show").value = S.show;
+      $("centroids").checked = S.centroids;
+      $("n-centroids").disabled = !S.centroids;
+    } else if (S.show === "matching") {
+      S.show = "all";
+      $("show").value = "all";
+    }
+    if (B < 3) $("mode").value = "2d";
+    S.mode = $("mode").value;
+    S.fromView = Boolean(v);
+    setBasis(v && v.fit_tokens !== undefined ? "tokens" : "sample");
   }
 
   // Where the origin (zero contribution) is along the current axes
@@ -520,34 +638,109 @@
       const f = b.flags[i];
       if (S.show === "sample" && !(f & FLAG_SAMPLE)) continue;
       if (S.show === "top" && !(f & FLAG_TOP)) continue;
+      if (S.show === "matching" && !S.match[i]) continue;
       (f & FLAG_TOP ? top : rest).push(i);
     }
     return [Int32Array.from(rest), Int32Array.from(top)];
   }
 
-  function tokenColouring(b, groups) {
+  // The shown points grouped by their token (see tokKey), most frequent first. The rank of a
+  // group sets its colour, for both "Colour: current token" and the centroids.
+  function tokenGroups(b, groups) {
     const half = (b.W - 1) / 2;
-    const counts = new Map();
-    for (const idx of groups) {
-      for (const i of idx) {
-        const t = b.ctxTok[i * b.W + half];
-        counts.set(t, (counts.get(t) || 0) + 1);
+    const keyOfTok = new Map();
+    const byKey = new Map();
+    const keys = groups.map((idx) => Array.from(idx, (i) => {
+      const t = b.ctxTok[i * b.W + half];
+      let key = keyOfTok.get(t);
+      if (key === undefined) {
+        key = tokKey(t);
+        keyOfTok.set(t, key);
       }
-    }
-    const top = [...counts.entries()].sort((a, c) => c[1] - a[1]).slice(0, N_TOKEN_COLOURS);
-    const colourOf = new Map(top.map(([t], k) => [t, TOKEN_COLOURS[k]]));
-    const other = [...counts.values()].reduce((a, c) => a + c, 0) - top.reduce((a, [, c]) => a + c, 0);
+      let g = byKey.get(key);
+      if (!g) {
+        g = { key, count: 0, variants: new Map(), points: [] };
+        byKey.set(key, g);
+      }
+      g.count++;
+      g.variants.set(t, (g.variants.get(t) || 0) + 1);
+      g.points.push(i);
+      return key;
+    }));
+    const ranked = [...byKey.values()].sort((a, c) => c.count - a.count || (a.key < c.key ? -1 : 1));
+    ranked.forEach((g, r) => {
+      g.rank = r;
+      const variants = [...g.variants.entries()].sort((a, c) => c[1] - a[1]);
+      const best = tokStr(variants[0][0]);
+      g.label = S.splitVariants ? tokenLabel(best) : stripTok(best) || tokenLabel(best);
+      g.title = variants.map(([t, c]) => `${tokenLabel(tokStr(t))} ${c}`).join(", ");
+    });
+    return { ranked, keys, byKey };
+  }
+
+  function nColoured() {
+    return Math.min(TOKEN_COLOURS.length, Math.max(N_TOKEN_COLOURS, S.centroids ? S.nCentroids : 0));
+  }
+
+  function groupColour(g) {
+    return g.rank < nColoured() ? TOKEN_COLOURS[g.rank] : OTHER_COLOUR;
+  }
+
+  function tokenColouring(groups, tg) {
+    const top = tg.ranked.slice(0, nColoured());
+    const total = tg.ranked.reduce((a, g) => a + g.count, 0);
+    const other = total - top.reduce((a, g) => a + g.count, 0);
     const legend = top
-      .map(([t, c], k) =>
-        `<span class="chip"><span class="swatch" style="background:${TOKEN_COLOURS[k]}"></span>` +
-        `<span class="pill">${esc(tokenLabel(tokStr(t)))}</span> ${fmtInt(c)}</span>`)
+      .map((g) =>
+        `<span class="chip" title="${esc(g.title)}"><span class="swatch" style="background:${groupColour(g)}"></span>` +
+        `<span class="pill">${esc(g.label)}</span> ${fmtInt(g.count)}</span>`)
       .join("") +
       (other > 0
         ? `<span class="chip"><span class="swatch" style="background:${OTHER_COLOUR}"></span>other ${fmtInt(other)}</span>`
         : "");
-    const colours = groups.map((idx) =>
-      Array.from(idx, (i) => colourOf.get(b.ctxTok[i * b.W + half]) || OTHER_COLOUR));
+    const colours = tg.keys.map((keys) => keys.map((key) => groupColour(tg.byKey.get(key))));
     return { colours, legend };
+  }
+
+  // Large markers at the mean position of the most frequent tokens among the shown points,
+  // drawn over the points, and their labels (annotations, so they stay readable on top).
+  function centroidLayer(b, is3d, tg, ink, bg) {
+    const top = tg.ranked.slice(0, S.nCentroids);
+    const mean = (g, k) => g.points.reduce((a, i) => a + coord(b, i, k), 0) / g.points.length;
+    const pos = top.map((g) => S.pc.map((k) => mean(g, k)));
+    const trace = {
+      type: is3d ? "scatter3d" : "scattergl",
+      mode: "markers",
+      name: "token centroids",
+      x: pos.map((p) => p[0]),
+      y: pos.map((p) => p[1]),
+      text: top.map((g) => `<b>${esc(g.label)}</b> centroid: mean of ${fmtInt(g.count)} points<br>${esc(g.title)}`),
+      hovertemplate: "%{text}<extra></extra>",
+      marker: {
+        size: is3d ? 10 : 17,
+        color: top.map((g) => groupColour(g)),
+        opacity: 1,
+        line: { color: ink, width: 2 },
+      },
+    };
+    if (is3d) trace.z = pos.map((p) => p[2]);
+    const labels = top.map((g, r) => {
+      const a = {
+        x: pos[r][0],
+        y: pos[r][1],
+        text: esc(g.label),
+        showarrow: false,
+        yshift: is3d ? 14 : 19,
+        font: { color: ink, size: 12 },
+        bgcolor: bg,
+        bordercolor: groupColour(g),
+        borderwidth: 1.5,
+        borderpad: 2,
+      };
+      if (is3d) a.z = pos[r][2];
+      return a;
+    });
+    return { trace, labels };
   }
 
   function drawPlot() {
@@ -563,13 +756,15 @@
     const muted = cssVar("--muted");
     const line = cssVar("--line");
     const accent = cssVar("--accent");
+    const bg = cssVar("--bg");
 
     const column = (idx, k) => Float32Array.from(idx, (i) => coord(b, i, k));
     let markerColour;
     let legend = "";
     let scale = {};
+    const tg = S.colorBy === "token" || S.centroids ? tokenGroups(b, groups) : null;
     if (S.colorBy === "token") {
-      const tc = tokenColouring(b, groups);
+      const tc = tokenColouring(groups, tg);
       markerColour = tc.colours;
       legend = tc.legend;
     } else if (S.colorBy === "pos") {
@@ -580,6 +775,9 @@
       markerColour = groups.map((idx) => Float32Array.from(idx, (i) => b.act[i]));
       scale = { colorscale: "Viridis", cmin: 0, cmax: b.maxAct, title: "activation" };
       legend = `<span class="muted">Colour: activation (length of the block's contribution).</span>`;
+    }
+    if (S.centroids && tg) {
+      legend += ` <span class="muted">Labelled markers: mean position of the ${Math.min(S.nCentroids, tg.ranked.length)} most frequent tokens shown.</span>`;
     }
     $("legend").innerHTML = legend;
 
@@ -616,7 +814,8 @@
       traces.push(tr);
       S.traceIdx.push(idx);
     });
-    // Trace 2: the hovered point; trace 3: the pinned point; trace 4: the origin.
+    // Trace 2: the hovered point; trace 3: the pinned point; then the origin and the
+    // token centroids, if shown.
     const ring = (colour, size) => ({
       type,
       mode: "markers",
@@ -633,6 +832,13 @@
     S.traceIdx.push(new Int32Array(0), new Int32Array(0));
     if (S.origin) traces.push(originTrace(b, is3d, groups, ink));
     if (S.origin) S.traceIdx.push(new Int32Array(0));
+    let labels = [];
+    if (S.centroids && tg && tg.ranked.length) {
+      const layer = centroidLayer(b, is3d, tg, ink, bg);
+      traces.push(layer.trace);
+      S.traceIdx.push(new Int32Array(0));
+      labels = layer.labels;
+    }
 
     const axis = (k) => ({
       title: { text: axisLabel(k) },
@@ -648,12 +854,14 @@
       showlegend: false,
       hovermode: "closest",
       hoverlabel: { align: "left", font: { family: cssVar("--mono"), size: 12 } },
-      uirevision: `${b.id}-${is3d}-${S.basis.kind}-${S.basis.n}`,
+      // A new revision resets zoom and camera: on a new block, axes or set of points
+      uirevision: [b.id, is3d, S.basis.kind, S.basis.n, S.basis.kind === "tokens" ? S.fitSrc : "", S.pc.join(","), S.show].join("|"),
     };
     if (is3d) {
-      layout.scene = { xaxis: axis(kx), yaxis: axis(ky), zaxis: axis(kz), aspectmode: "data" };
+      layout.scene = { xaxis: axis(kx), yaxis: axis(ky), zaxis: axis(kz), aspectmode: "data", annotations: labels };
     } else {
       Object.assign(layout, {
+        annotations: labels,
         xaxis: axis(kx),
         yaxis: { ...axis(ky), scaleanchor: "x", scaleratio: 1 },
         dragmode: "lasso",
@@ -960,7 +1168,7 @@
       $("logits").innerHTML = `<p class="muted">No logit effects stored.</p>`;
       return;
     }
-    const stored = S.basis.kind === "sample";
+    const stored = S.basis.stored;
     const groups = stored
       ? [...new Set(S.pc)].map((k) => [`PC${k + 1} (${fmtShare(b.h.explained_variance_ratio[k])} of variance)`, lg.pcs[k]])
       : [];
@@ -1009,12 +1217,51 @@
         renderSelected();
       });
     });
-    $("fit").addEventListener("change", () => {
-      setBasis($("fit").value);
+    const redrawAxes = () => {
       drawPlot();
       renderVariance();
       renderLogits();
       renderSelected();
+    };
+    $("fit").addEventListener("change", () => {
+      setBasis($("fit").value);
+      redrawAxes();
+      if ($("fit").value === "tokens" && !S.fitSrc) $("fit-tokens").focus();
+    });
+    let typing = 0;
+    const onTokens = () => {
+      clearTimeout(typing);
+      updateMatch();
+      if (S.basis.kind === "tokens") setBasis("tokens");
+      if (S.basis.kind === "tokens" || S.show === "matching") redrawAxes();
+    };
+    $("fit-tokens").addEventListener("input", () => {
+      clearTimeout(typing);
+      typing = setTimeout(onTokens, 250);
+    });
+    $("fit-tokens").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") onTokens();
+    });
+    $("view").addEventListener("change", () => {
+      const v = $("view").value;
+      applyView(v === "" ? -1 : Number(v));
+      renderLasso([]);
+      redrawAxes();
+    });
+    $("centroids").addEventListener("change", () => {
+      S.centroids = $("centroids").checked;
+      $("n-centroids").disabled = !S.centroids;
+      drawPlot();
+    });
+    $("n-centroids").addEventListener("input", () => {
+      const n = Math.round(Number($("n-centroids").value));
+      if (!Number.isFinite(n) || n < 1) return;
+      S.nCentroids = Math.min(MAX_CENTROIDS, n);
+      drawPlot();
+    });
+    $("split-variants").addEventListener("change", () => {
+      S.splitVariants = $("split-variants").checked;
+      drawPlot();
     });
     $("mode").addEventListener("change", () => {
       S.mode = $("mode").value;
@@ -1027,6 +1274,7 @@
     });
     $("show").addEventListener("change", () => {
       S.show = $("show").value;
+      updateTokenBox();
       drawPlot();
     });
     $("point-size").addEventListener("input", () => {

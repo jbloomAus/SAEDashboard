@@ -23,6 +23,7 @@ from sae_dashboard.block_dashboard import (
 )
 from sae_dashboard.block_dashboard.binary_format import maybe_gunzip
 from sae_dashboard.block_dashboard.bsf_utils import block_latents, effective_W_dec
+from sae_dashboard.block_dashboard.config import validate_view
 from sae_dashboard.block_dashboard.data import FLAG_SAMPLE, FLAG_TOP, STATIC_FILES
 from sae_dashboard.block_dashboard.runner import token_strings
 from sae_dashboard.block_dashboard.sampling import BlockAccumulator, log_hist_edges
@@ -545,3 +546,93 @@ def test_config_validation() -> None:
         BlockDashboardConfig(coord_dtype="float64")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         BlockDashboardConfig(blocks_per_file=0)
+
+
+MONTHS = {
+    "name": "Months",
+    "fit_tokens": "^(jan|feb|mar)$",
+    "axes": [2, 3],
+    "show": "matching",
+    "centroids": True,
+}
+
+
+def test_validate_view_fills_defaults() -> None:
+    assert validate_view({"name": "v"}) == {
+        "name": "v",
+        "show": "all",
+        "centroids": False,
+    }
+    assert validate_view(MONTHS, block_size=4) == MONTHS
+    assert validate_view({"name": "v", "axes": (1, 2, 4)})["axes"] == [1, 2, 4]
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        {"fit_tokens": "a"},  # no name
+        {"name": ""},
+        {"name": "v", "colour": "act"},  # unknown key
+        {"name": "v", "fit_tokens": "("},  # invalid regex
+        {"name": "v", "fit_tokens": 3},
+        {"name": "v", "axes": [1]},
+        {"name": "v", "axes": [1, 2, 3, 4]},
+        {"name": "v", "axes": [0, 1]},  # 1-based
+        {"name": "v", "axes": [2, 2]},
+        {"name": "v", "axes": [1, 2.0]},
+        {"name": "v", "axes": [1, True]},
+        {"name": "v", "axes": [1, 5]},  # beyond the block size
+        {"name": "v", "show": "lasso"},
+        {"name": "v", "show": "matching"},  # needs fit_tokens
+        {"name": "v", "centroids": "yes"},
+        ["name", "v"],
+    ],
+)
+def test_validate_view_rejects_bad_views(view: object) -> None:
+    with pytest.raises(ValueError):
+        validate_view(view, block_size=4)
+
+
+def test_config_validates_views() -> None:
+    cfg = BlockDashboardConfig(views={2: [{"name": "a", "axes": [1, 3]}]})
+    assert cfg.views == {
+        2: [{"name": "a", "axes": [1, 3], "show": "all", "centroids": False}]
+    }
+    with pytest.raises(ValueError, match="not in blocks"):
+        BlockDashboardConfig(blocks=[1, 2], views={3: [{"name": "a"}]})
+    with pytest.raises(ValueError, match="unique"):
+        BlockDashboardConfig(views={2: [{"name": "a"}, {"name": "a"}]})
+    with pytest.raises(ValueError, match="block ids"):
+        BlockDashboardConfig(views={"2": [{"name": "a"}]})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="list"):
+        BlockDashboardConfig(views={2: {"name": "a"}})  # type: ignore[dict-item]
+
+
+def test_block_dashboard_views_round_trip(
+    model: HookedTransformer, bsf_tokens: torch.Tensor, tmp_path: Path
+) -> None:
+    sae = _make_jumprelu_bsf(model, bsf_tokens)
+    views = {5: [MONTHS, {"name": "PC1 vs PC4", "axes": [1, 4]}]}
+    cfg = BlockDashboardConfig(
+        blocks=[1, 5], n_points=8, n_top=3, views=views, verbose=False
+    )
+    data = BlockDashboardRunner(cfg).run(sae, model, bsf_tokens)
+    assert data.blocks[1].views == []
+    assert data.blocks[5].views == cfg.views[5]
+    out = data.save(tmp_path / "site", gzip=False)
+    loaded = BlockDashboardData.load(out)
+    assert loaded.blocks[1].views == []
+    assert loaded.blocks[5].views == cfg.views[5]
+    # The views are in the block's container header, where the viewer reads them
+    header, _ = decode_container((out / "data" / "blocks" / "5.bin").read_bytes())
+    assert header["views"][0]["fit_tokens"] == MONTHS["fit_tokens"]
+    # Views are checked against the block size before any work is done
+    too_far = {5: [{"name": "v", "axes": [1, BLOCK_SIZE + 1]}]}
+    with pytest.raises(ValueError, match="out of range"):
+        BlockDashboardRunner(
+            BlockDashboardConfig(blocks=[5], views=too_far, verbose=False)
+        ).run(sae, model, bsf_tokens)
+    # ... and again when saving
+    data.blocks[5].views = too_far[5]
+    with pytest.raises(ValueError, match="out of range"):
+        data.save(tmp_path / "bad")

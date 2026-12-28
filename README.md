@@ -197,7 +197,16 @@ data = BlockDashboardRunner(cfg).run(bsf, model, tokens)  # tokens: (n_prompts, 
 data.save("bsf_dashboard")  # view with: python -m http.server -d bsf_dashboard
 ```
 
-See [docs/block-dashboard.md](docs/block-dashboard.md) for a full example, the options and the file format.
+In the viewer, "Fit axes to → Tokens matching…" refits the axes to the points whose token matches a regular expression (with Show → "Matching tokens" to hide the rest), and "Token centroids" marks the mean position of the most frequent tokens. Preset views for chosen blocks can be set from Python, and a block opens in its first one:
+
+```python
+cfg = BlockDashboardConfig(
+    blocks=[404, 17, 9000],
+    views={404: [{"name": "Months ring", "fit_tokens": "^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)", "axes": [2, 3], "show": "matching", "centroids": True}]},
+)
+```
+
+See [docs/block-dashboard.md](docs/block-dashboard.md) for a full example, the options, the viewer's tools and the file format.
 
 ## Configuration Options
 

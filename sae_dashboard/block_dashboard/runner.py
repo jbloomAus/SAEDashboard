@@ -18,7 +18,7 @@ from sae_dashboard.block_dashboard.bsf_utils import (
     decoder_bases,
     is_bsf,
 )
-from sae_dashboard.block_dashboard.config import BlockDashboardConfig
+from sae_dashboard.block_dashboard.config import BlockDashboardConfig, validate_views
 from sae_dashboard.block_dashboard.data import (
     FLAG_SAMPLE,
     FLAG_TOP,
@@ -118,6 +118,11 @@ class BlockDashboardRunner:
             raise ValueError(f"block ids must be in [0, {n_blocks})")
         if not blocks:
             raise ValueError("no blocks selected")
+        stray = sorted(set(cfg.views) - set(blocks))
+        if stray:
+            raise ValueError(f"views given for blocks not in the dashboard: {stray}")
+        for views in cfg.views.values():
+            validate_views(views, block_size)
 
         tokens = tokens.cpu()
         n_rows, seq_len = tokens.shape
@@ -287,6 +292,7 @@ class BlockDashboardRunner:
             explained_variance=variance.astype(np.float32),
             hist_edges=hist_edges,
             hist_counts=hist_counts,
+            views=list(cfg.views.get(int(g), [])),
         )
 
 

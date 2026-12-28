@@ -29,6 +29,7 @@ from sae_dashboard.block_dashboard.binary_format import (
     encode_container,
     maybe_gunzip,
 )
+from sae_dashboard.block_dashboard.config import validate_views
 
 MANIFEST_FORMAT = "sae-dashboard-bsf-blocks"
 MANIFEST_VERSION = 1
@@ -73,6 +74,9 @@ class BlockData:
     hist_edges: np.ndarray  # (n_bins + 1,) float32
     hist_counts: np.ndarray  # (n_bins,) int64
     logits: dict[str, Any] = field(default_factory=dict)
+    views: list[dict[str, Any]] = field(
+        default_factory=list
+    )  # BlockDashboardConfig.views
 
     @property
     def n_top(self) -> int:
@@ -127,6 +131,8 @@ class BlockData:
             },
             "logits": self.logits,
         }
+        if self.views:
+            header["views"] = validate_views(self.views, int(self.coords.shape[1]))
         arrays = {
             "seq": self.seq.astype(np.uint32),
             "pos": self.pos.astype(pos_dtype),
@@ -163,6 +169,7 @@ class BlockData:
             hist_edges=np.array(header["hist"]["edges"], dtype=np.float32),
             hist_counts=np.array(header["hist"]["counts"], dtype=np.int64),
             logits=header["logits"],
+            views=header.get("views", []),
         )
 
 

@@ -1,7 +1,83 @@
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, Optional
 
 import torch
+
+VIEW_KEYS = ("name", "fit_tokens", "axes", "show", "centroids")
+VIEW_SHOW = ("all", "sample", "top", "matching")
+
+
+def validate_view(view: Any, block_size: Optional[int] = None) -> dict[str, Any]:
+    """
+    Checks a preset view (see ``BlockDashboardConfig.views``) and returns a copy with the
+    defaults filled in (``show="all"``, ``centroids=False``). ``block_size``, if given,
+    bounds the axis numbers.
+    """
+    if not isinstance(view, dict):
+        raise ValueError(f"a view must be a dict, got {type(view).__name__}")
+    unknown = sorted(set(view) - set(VIEW_KEYS))
+    if unknown:
+        raise ValueError(f"unknown view keys {unknown}; allowed: {list(VIEW_KEYS)}")
+    name = view.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("every view needs a non-empty name")
+    out: dict[str, Any] = {"name": name}
+    pattern = view.get("fit_tokens")
+    if pattern is not None:
+        if not isinstance(pattern, str):
+            raise ValueError(f"view {name!r}: fit_tokens must be a string")
+        try:
+            re.compile(pattern)
+        except re.error as e:
+            raise ValueError(
+                f"view {name!r}: fit_tokens is not a valid regular expression ({e})"
+            ) from e
+        out["fit_tokens"] = pattern
+    axes = view.get("axes")
+    if axes is not None:
+        if (
+            not isinstance(axes, (list, tuple))
+            or len(axes) not in (2, 3)
+            or not all(isinstance(a, int) and not isinstance(a, bool) for a in axes)
+        ):
+            raise ValueError(
+                f"view {name!r}: axes must be 2 or 3 principal axis numbers, e.g. [2, 3]"
+            )
+        if min(axes) < 1 or len(set(axes)) != len(axes):
+            raise ValueError(
+                f"view {name!r}: axes are distinct and numbered from 1 (PC1)"
+            )
+        if block_size is not None and max(axes) > block_size:
+            raise ValueError(
+                f"view {name!r}: axis {max(axes)} is out of range for blocks of "
+                f"{block_size} latents"
+            )
+        out["axes"] = [int(a) for a in axes]
+    show = view.get("show", "all")
+    if show not in VIEW_SHOW:
+        raise ValueError(f"view {name!r}: show must be one of {list(VIEW_SHOW)}")
+    if show == "matching" and "fit_tokens" not in out:
+        raise ValueError(f'view {name!r}: show="matching" needs fit_tokens')
+    out["show"] = show
+    centroids = view.get("centroids", False)
+    if not isinstance(centroids, bool):
+        raise ValueError(f"view {name!r}: centroids must be True or False")
+    out["centroids"] = centroids
+    return out
+
+
+def validate_views(
+    views: Any, block_size: Optional[int] = None
+) -> list[dict[str, Any]]:
+    """Checks one block's list of preset views (names must be unique)."""
+    if not isinstance(views, (list, tuple)):
+        raise ValueError("each block's views must be a list of dicts")
+    out = [validate_view(v, block_size) for v in views]
+    names = [v["name"] for v in out]
+    if len(set(names)) != len(names):
+        raise ValueError(f"view names must be unique within a block, got {names}")
+    return out
 
 
 @dataclass
@@ -47,6 +123,19 @@ class BlockDashboardConfig:
         title: Title shown on the dashboard. Defaults to a description of the BSF.
         metadata: Free-form key/value pairs shown in the dashboard's header, e.g. where the
             BSF and the dataset come from.
+
+    Preset views:
+        views: Optional preset views of chosen blocks, ``{block_id: [view, ...]}``. A view is
+            a dict with a ``name`` and any of: ``fit_tokens``, a regular expression (applied
+            case-insensitively, so keep to syntax that JavaScript and Python share) for the
+            tokens to fit the principal axes to; ``axes``, the principal axes to plot,
+            numbered from 1 as in the viewer, ``[x, y]`` for 2D or ``[x, y, z]`` for 3D;
+            ``show``, one of "all" (default), "sample", "top" or "matching" (only the points
+            whose token matches ``fit_tokens``); and ``centroids``, whether to mark where
+            the most frequent tokens sit on average. The viewer lists a block's views in a
+            "Views" menu and opens the block in its first view. For example
+            ``{404: [{"name": "Months", "fit_tokens": "^(jan|feb|mar)$", "axes": [2, 3],
+            "show": "matching", "centroids": True}]}``.
     """
 
     blocks: Optional[list[int]] = None
@@ -67,6 +156,7 @@ class BlockDashboardConfig:
     gzip: bool = True
     title: Optional[str] = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    views: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     verbose: bool = True
 
     def __post_init__(self) -> None:
@@ -82,6 +172,14 @@ class BlockDashboardConfig:
             raise ValueError("blocks_per_file must be at least 1")
         if self.minibatch_size_prompts < 1 or self.block_batch_size < 1:
             raise ValueError("minibatch_size_prompts and block_batch_size must be >= 1")
+        if not isinstance(self.views, dict):
+            raise ValueError("views must be a dict {block_id: [view, ...]}")
+        for g in self.views:
+            if not isinstance(g, int) or isinstance(g, bool):
+                raise ValueError(f"views keys must be block ids (ints), got {g!r}")
+            if self.blocks is not None and g not in self.blocks:
+                raise ValueError(f"views given for block {g}, which is not in blocks")
+        self.views = {g: validate_views(v) for g, v in self.views.items()}
 
     @property
     def torch_coord_dtype(self) -> torch.dtype:
