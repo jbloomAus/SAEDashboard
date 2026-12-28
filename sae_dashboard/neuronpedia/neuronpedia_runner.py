@@ -24,6 +24,7 @@ from transformers import (
     PreTrainedTokenizerBase,
 )
 
+from sae_dashboard.block_dashboard.bsf_utils import check_not_bsf
 from sae_dashboard.components_config import (
     ActsHistogramConfig,
     Column,
@@ -476,6 +477,8 @@ class NeuronpediaRunner:
 
         self.sae.cfg.dataset_path = self.cfg.huggingface_dataset_path  # type: ignore
         self.sae.cfg.context_size = self.cfg.n_tokens_in_prompt  # type: ignore
+
+        check_not_bsf(self.sae)
 
         # Handle architecture as either attribute or method
         architecture = self.sae.cfg.architecture

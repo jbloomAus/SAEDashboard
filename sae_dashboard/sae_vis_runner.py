@@ -17,6 +17,7 @@ from torch import Tensor
 from tqdm.auto import tqdm
 from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
+from sae_dashboard.block_dashboard.bsf_utils import check_not_bsf
 from sae_dashboard.components import (
     ActsHistogramData,
     DecoderWeightsDistribution,
@@ -146,6 +147,8 @@ class SaeVisRunner:
             PreTrainedTokenizerBase
         ] = None,  # Required for HuggingFace models
     ) -> SaeVisData:
+        check_not_bsf(encoder)
+
         # Apply random seed
         self.set_seeds()
 

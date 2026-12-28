@@ -17,6 +17,7 @@ This codebase was originally designed to replicate Anthropic's sparse autoencode
 - Faster large runs: per-feature stats are computed for whole feature batches, with opt-in `--activation-cache-gpu-gb` (keep model activations on the GPU between feature batches) and `--corrcoef-device` (correlations on the GPU)
 - Vector and neuron dashboards: `sae_dashboard.neuronpedia.neuronpedia_vector_runner` for steering/probe vectors at any hook point, and `sae_dashboard.neuronpedia.neuronpedia_neuron_runner` for model neurons by index
 - Looped transformers (e.g. Inkling 2 Mini) and MoE expert-neuron dashboards; see [docs/inkling2-mini.md](docs/inkling2-mini.md)
+- Block dashboards for block-sparse featurizers (BSFs): a 3D point cloud per block linked to the tokens it fires on; see [docs/block-dashboard.md](docs/block-dashboard.md)
 
 ## Installation
 
@@ -183,6 +184,20 @@ config = NeuronpediaRunnerConfig(
 ```
 
 See `scripts/generate_transcoder_dashboards_test.py` for a full example.
+
+## Block-Sparse Featurizers (BSFs)
+
+A BSF (SAELens 6.61+) groups its latents into blocks, and the basis inside a block is arbitrary, so BSFs get a block-level dashboard instead of per-latent ones. For each block it draws a point cloud of the block's decoder contributions on a uniform sample of the tokens it fires on (plus its top activations), with selectable principal axes, linked both ways to the tokens' contexts. Block data is stored in a compact binary format, and the output is a static site:
+
+```python
+from sae_dashboard.block_dashboard import BlockDashboardConfig, BlockDashboardRunner
+
+cfg = BlockDashboardConfig(blocks=[404, 17, 9000], n_points=4000, n_top=100)
+data = BlockDashboardRunner(cfg).run(bsf, model, tokens)  # tokens: (n_prompts, seq_len)
+data.save("bsf_dashboard")  # view with: python -m http.server -d bsf_dashboard
+```
+
+See [docs/block-dashboard.md](docs/block-dashboard.md) for a full example, the options and the file format.
 
 ## Configuration Options
 
