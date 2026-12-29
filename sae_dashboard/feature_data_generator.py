@@ -75,7 +75,6 @@ class FeatureDataGenerator:
         # activation is the norm of its code. `get_feature_data` leaves the block point cloud
         # statistics of the last feature batch here.
         self.is_bsf = is_bsf(encoder)
-        self.exclude_ignored = cfg.excludes_ignored_tokens_from_stats(self.is_bsf)
         self.block_encoder: BlockEncoder | None = None
         self.block_stats: BlockStats | None = None
         if self.is_bsf and cfg.use_dfa:
@@ -234,7 +233,8 @@ class FeatureDataGenerator:
                 feature_acts=feature_acts,
                 corrcoef_neurons=corrcoef_neurons,
                 corrcoef_encoder=corrcoef_encoder,
-                valid=valid if self.exclude_ignored else None,
+                # For BSFs the ignored positions count nowhere, correlations included
+                valid=valid if self.is_bsf else None,
             )
 
             if block_stats is not None and codes is not None:

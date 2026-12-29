@@ -152,7 +152,7 @@ class SaeVisRunner:
             PreTrainedTokenizerBase
         ] = None,  # Required for HuggingFace models
     ) -> SaeVisData:
-        bsf = self.setup_bsf_layout(encoder)
+        bsf = self.setup_bsf(encoder, model, tokenizer)
 
         # Apply random seed
         self.set_seeds()
@@ -267,7 +267,7 @@ class SaeVisRunner:
             )
             stats_acts = (
                 all_feat_acts * ignore_tokens_mask.unsqueeze(-1)
-                if self.cfg.excludes_ignored_tokens_from_stats(bsf)
+                if bsf  # for BSFs the ignored positions count nowhere
                 else all_feat_acts
             )
             feature_stats = FeatureStatistics.create(
@@ -411,16 +411,30 @@ class SaeVisRunner:
 
         return sae_vis_data
 
-    def setup_bsf_layout(self, encoder: SAE) -> bool:  # type: ignore
+    def setup_bsf(
+        self,
+        encoder: SAE,  # type: ignore
+        model: Any,
+        tokenizer: Optional[PreTrainedTokenizerBase] = None,
+    ) -> bool:
         """
         Block-sparse featurizers (BSFs) are shown with one feature per block, whose activation is
-        the norm of the block's code, plus a 3D point cloud panel per block. Adds that panel to
-        the feature-centric layout for a BSF, and returns whether ``encoder`` is a BSF.
+        the norm of the block's code, plus a 3D point cloud panel per block. For a BSF, this adds
+        that panel to the feature-centric layout and ignores the BOS token (BSFs aren't trained on
+        it). Returns whether ``encoder`` is a BSF.
         """
         if is_bsf(encoder):
             self.cfg.feature_centric_layout = (
                 self.cfg.feature_centric_layout.with_block_cloud()
             )
+            tok = (
+                tokenizer
+                if tokenizer is not None
+                else getattr(model, "tokenizer", None)
+            )
+            bos = getattr(tok, "bos_token_id", None)
+            if bos is not None:
+                self.cfg.ignore_tokens = set(self.cfg.ignore_tokens) | {int(bos)}
             return True
         if self.cfg.feature_centric_layout.block_cloud_cfg is not None:
             raise ValueError("The block cloud panel is only available for BSFs")
