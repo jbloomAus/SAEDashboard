@@ -313,13 +313,21 @@
 
         function prepare() {
             const cols = state.axes.map(column);
-            const mean = cols.map(c => c.reduce((a, b) => a + b, 0) / n);
-            X = cols[0].map(v => v - mean[0]);
-            Y = cols.length > 1 ? cols[1].map(v => v - mean[1]) : new Float32Array(n);
-            Z = cols.length > 2 ? cols[2].map(v => v - mean[2]) : new Float32Array(n);
-            const r = new Float32Array(n);
-            for (let i = 0; i < n; i++) r[i] = Math.hypot(X[i], Y[i], Z[i]);
-            scale = 0.44 * Math.min(W, H) / Math.max(percentile(r, 0.98), 1e-9);
+            // Fit the 1st-99th percentile box of the selected PCs, centred on the box: clouds are often
+            // skewed (a long tail towards the top activations), which a mean and a radius fit badly
+            const lows = cols.map(c => percentile(c, 0.01)), highs = cols.map(c => percentile(c, 0.99));
+            const mid = lows.map((l, k) => (l + highs[k]) / 2);
+            const spans = highs.map((h, k) => Math.max(h - lows[k], 1e-9));
+            X = cols[0].map(v => v - mid[0]);
+            Y = cols.length > 1 ? cols[1].map(v => v - mid[1]) : new Float32Array(n);
+            Z = cols.length > 2 ? cols[2].map(v => v - mid[2]) : new Float32Array(n);
+            if (cols.length === 3) {
+                // Any rotation can turn the two widest spans onto one screen axis
+                const [a, b] = [...spans].sort((u, v) => v - u);
+                scale = 0.85 * Math.min(W, H) / Math.hypot(a, b);
+            } else {
+                scale = 0.88 * Math.min(W / spans[0], H / (spans[1] || spans[0]));
+            }
             const th = theme();
             if (state.color === "act") {
                 let max = 0;
