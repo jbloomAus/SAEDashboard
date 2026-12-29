@@ -1,10 +1,32 @@
 // ! Using `DATA.blockCloudData` to draw the point cloud of a BSF block, linked to the sequences
 
 (function () {
-    const AXIS_COLORS = ["#ef4444", "#22c55e", "#3b82f6"]; // x, y, z (= red, green, blue in "pca" colouring)
-    const LIME = "#a3e635";
-    const FLAG_TOP = 1, FLAG_SAMPLE = 2, FLAG_SHOWN = 4, FLAG_BOLD = 8;
-    const MONO = "Consolas, Menlo, Monaco, monospace";
+    // Axis colours (x, y, z) and point styling, per theme
+    const THEMES = {
+        light: {
+            axes: ["#dc2626", "#16a34a", "#2563eb"],
+            idle: "#9ca3af",
+            pcaLo: 0.1, pcaSpan: 0.75,   // darker PCA-RGB, so points read on white
+            outline: "rgba(0,0,0,0.35)",
+            ring: "#111827", ringInner: "#ffffff",
+            hist: {fg: "#444", grid: "#eee", line: "black"},
+        },
+        dark: {
+            axes: ["#f87171", "#34d399", "#60a5fa"],
+            idle: "#6b7280",
+            pcaLo: 0.25, pcaSpan: 0.75,
+            outline: "rgba(0,0,0,0.45)",
+            ring: "#ffffff", ringInner: "#111827",
+            hist: {fg: "#c9ced8", grid: "#2c313c", line: "#e5e7eb"},
+        },
+    };
+    const FLAG_TOP = 1;
+    const BINS = 25;
+    const ROTATE_SPEED = 0.25; // radians per second about the vertical axis
+    const THEME_KEY = "sae-dashboard-theme";
+
+    const isDark = () => document.documentElement.classList.contains("sae-dark");
+    const theme = () => THEMES[isDark() ? "dark" : "light"];
 
     // Typed arrays from base64-encoded little-endian bytes
     function fromBase64(b64, dtype) {
@@ -62,6 +84,36 @@
         return e;
     }
 
+    // ! Theme: one class on <html>, remembered in localStorage (light by default)
+    function storedTheme() {
+        try { return window.localStorage.getItem(THEME_KEY); } catch (e) { return null; }
+    }
+    function restyleHistograms() {
+        // The upstream Plotly histograms draw their axes in fixed colours
+        const t = theme().hist;
+        document.querySelectorAll(".plotly-hist").forEach(h => {
+            if (!h.data || typeof Plotly === "undefined") return;
+            Plotly.relayout(h, {
+                "font.color": t.fg,
+                "xaxis.gridcolor": t.grid, "yaxis.gridcolor": t.grid,
+                "xaxis.zerolinecolor": t.grid, "yaxis.zerolinecolor": t.grid,
+                "shapes[0].line.color": t.line, "shapes[1].line.color": t.line,
+            });
+        });
+    }
+    function setTheme(dark) {
+        document.documentElement.classList.toggle("sae-dark", dark);
+        try { window.localStorage.setItem(THEME_KEY, dark ? "dark" : "light"); } catch (e) { /* no storage */ }
+        restyleHistograms();
+        if (window.BLOCK_CLOUD) window.BLOCK_CLOUD.restyle();
+    }
+    if (!window.BLOCK_CLOUD_THEME_SET) {
+        window.BLOCK_CLOUD_THEME_SET = true;
+        document.documentElement.classList.toggle("sae-dark", storedTheme() === "dark");
+    }
+    const MOON = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M6 .5a7.5 7.5 0 1 0 9.5 9.5A6 6 0 0 1 6 .5z"/></svg>';
+    const SUN = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="8" cy="8" r="3.2" fill="currentColor"/><g stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M8 .8v2M8 13.2v2M.8 8h2M13.2 8h2M2.9 2.9l1.4 1.4M11.7 11.7l1.4 1.4M2.9 13.1l1.4-1.4M11.7 4.3l1.4-1.4"/></g></svg>';
+
     // Hovering or clicking a token with a point (in any sequence) talks to the current block cloud.
     // These listeners are added once; `window.BLOCK_CLOUD` is replaced every time a feature is drawn.
     if (!window.BLOCK_CLOUD_LISTENERS) {
@@ -81,6 +133,22 @@
         });
     }
 
+    if (!document.getElementById("sae-theme-toggle")) {
+        const button = el("button", null, document.body);
+        button.id = "sae-theme-toggle";
+        button.type = "button";
+        const show = () => {
+            button.innerHTML = isDark() ? SUN : MOON;
+            button.title = isDark() ? "Light theme" : "Dark theme";
+        };
+        show();
+        button.addEventListener("click", () => {
+            setTheme(!isDark());
+            show();
+        });
+    }
+    if (isDark()) restyleHistograms();
+
     Object.entries(DATA.blockCloudData || {}).forEach(([idSuffix, d]) => {
         const root = document.getElementById(`block-cloud-${idSuffix}`);
         if (!root) return;
@@ -88,9 +156,10 @@
         window.BLOCK_CLOUD = null;
 
         const title = el("h4", null, root);
-        title.innerHTML = "BLOCK POINT CLOUD";
+        title.textContent = "BLOCK POINT CLOUD";
         title.title = "Each point is a token the block fires on, at the block's decoder contribution "
             + "there, in the principal axes of a uniform sample of the block's firings.";
+
         const panel = el("div", "bc-panel", root);
         panel.style.width = `${d.width}px`;
         if (!d.n) {
@@ -102,8 +171,6 @@
         const coords = fromBase64(d.coords, d.coordsDtype);
         const acts = fromBase64(d.acts, "f4");
         const flags = fromBase64(d.flags, "u1");
-        const rows = fromBase64(d.rows, "u4");
-        const positions = fromBase64(d.positions, "u4");
         const ctx = fromBase64(d.ctx, "i4");
         // Token strings, with line breaks and tabs made visible so contexts stay on one line
         const strs = d.strs.map(t => t.replace(/\r?\n/g, "\u21b5").replace(/\t/g, "\u2192"));
@@ -115,242 +182,362 @@
         };
 
         const state = {
-            axes: [0, Math.min(1, B - 1), Math.min(2, B - 1)],
-            is3d: B >= 3,
+            axes: [0, 1, 2].filter(k => k < B), // the PCs on x, y and z
+            age: [0, 1, 2].filter(k => k < B),  // when each was selected (a 4th replaces the oldest)
+            clock: 3,
             color: "pca",
-            halos: true,
+            rotate: B >= 3,
+            yaw: 0.6,
+            pitch: 0.35,
+            zoom: 1,
             hovered: -1,
             hoverFromPlot: false,
             pinned: -1,
-            restyling: false,
         };
+        const is3d = () => state.axes.length === 3;
 
-        // ! Controls: one PC per axis, 2D/3D, colouring, halos
-        const bar = el("div", "bc-bar", panel);
-        const selects = ["x", "y", "z"].map((name, k) => {
-            const wrap = el("span", "bc-axis", bar);
-            const label = el("span", "bc-axis-label", wrap);
-            label.textContent = name;
-            label.style.color = AXIS_COLORS[k];
-            const select = el("select", null, wrap);
-            d.evr.forEach((v, i) => {
-                const opt = el("option", null, select);
-                opt.value = i;
-                opt.textContent = `PC${i + 1} ${(100 * v).toFixed(1)}%`;
-            });
-            select.value = state.axes[k];
-            select.addEventListener("change", () => {
-                state.axes[k] = +select.value;
-                draw();
-            });
-            return wrap;
+        // ! PC tiles: one per PC, with its variance and a histogram of the points along it
+        let lo = 0, hi = 0;
+        for (let i = 0; i < coords.length; i++) {
+            if (Number.isFinite(coords[i])) { lo = Math.min(lo, coords[i]); hi = Math.max(hi, coords[i]); }
+        }
+        if (lo === hi) { lo -= 0.5; hi += 0.5; }
+        const counts = d.evr.map(() => new Array(BINS).fill(0));
+        let maxCount = 1;
+        for (let i = 0; i < n; i++) {
+            for (let k = 0; k < d.evr.length; k++) {
+                const v = coords[i * B + k];
+                if (!Number.isFinite(v)) continue;
+                const bin = Math.max(0, Math.min(BINS - 1, Math.floor((v - lo) / (hi - lo) * BINS)));
+                maxCount = Math.max(maxCount, ++counts[k][bin]);
+            }
+        }
+        const zeroX = (0 - lo) / (hi - lo) * 100;
+        const tiles = el("div", "bc-tiles", panel);
+        const tileEls = d.evr.map((v, k) => {
+            const t = el("button", "bc-tile", tiles);
+            t.type = "button";
+            const bars = counts[k].map((c, bin) => {
+                const height = c / maxCount * 26;
+                return `<rect x="${bin * 4}" y="${(28 - height).toFixed(2)}" width="3.4" height="${height.toFixed(2)}"/>`;
+            }).join("");
+            t.innerHTML = `<span class="bc-tile-head"><span>PC${k + 1}</span><span class="bc-tile-axis"></span></span>`
+                + `<svg class="bc-tile-hist" viewBox="0 0 100 29" preserveAspectRatio="none" aria-hidden="true">`
+                + `<line class="bc-tile-zero" x1="${zeroX}" x2="${zeroX}" y1="0" y2="28"/>`
+                + `<g class="bc-tile-bars">${bars}</g><line class="bc-tile-base" x1="0" x2="100" y1="28.5" y2="28.5"/></svg>`
+                + `<span class="bc-tile-var">${(100 * v).toFixed(1)}%</span>`;
+            t.addEventListener("click", () => toggleDim(k));
+            return t;
         });
-        const chip = (text, onClick) => {
-            const c = el("span", "bc-chip", bar);
-            c.textContent = text;
+
+        function showTiles() {
+            const th = theme();
+            const oldest = state.axes.length === 3 ? state.axes[state.age.indexOf(Math.min(...state.age))] : -1;
+            tileEls.forEach((t, k) => {
+                const axis = state.axes.indexOf(k);
+                const color = axis >= 0 ? th.axes[axis] : th.idle;
+                t.classList.toggle("bc-on", axis >= 0);
+                t.style.setProperty("--tile-c", color);
+                t.querySelector(".bc-tile-axis").textContent = axis >= 0 ? "xyz"[axis] : "+";
+                t.title = `PC${k + 1} \u00b7 ${(100 * d.evr[k]).toFixed(1)}% of the variance`
+                    + (axis < 0 && oldest >= 0 ? ` \u00b7 replaces PC${oldest + 1}` : "");
+            });
+        }
+
+        function toggleDim(k) {
+            const slot = state.axes.indexOf(k);
+            if (slot >= 0) {
+                if (state.axes.length <= Math.min(2, B)) return; // keep at least two axes
+                state.axes.splice(slot, 1);
+                state.age.splice(slot, 1);
+            } else if (state.axes.length < 3) {
+                state.axes.push(k);
+                state.age.push(state.clock++);
+            } else {
+                const oldest = state.age.indexOf(Math.min(...state.age));
+                state.axes[oldest] = k;
+                state.age[oldest] = state.clock++;
+            }
+            prepare();
+            showTiles();
+            showControls();
+            startLoop();
+            draw();
+        }
+
+        // ! Controls: auto-rotate and colouring
+        const bar = el("div", "bc-bar", panel);
+        const chip = (onClick) => {
+            const c = el("button", "bc-chip", bar);
+            c.type = "button";
             c.addEventListener("click", onClick);
             return c;
         };
-        const dimChip = chip("3D", () => {
-            if (B < 3) return;
-            state.is3d = !state.is3d;
-            draw();
+        const rotateChip = chip(() => {
+            state.rotate = !state.rotate;
+            showControls();
+            startLoop();
         });
-        const colorChip = chip("color: pca", () => {
+        const colorChip = chip(() => {
             state.color = state.color === "pca" ? "act" : "pca";
+            prepare();
+            showControls();
             draw();
         });
-        const haloChip = chip("halos", () => {
-            state.halos = !state.halos;
-            draw();
-        });
-        haloChip.title = "Ring the bold tokens of the sequences";
-
-        const plot = el("div", "bc-plot", panel);
-        plot.style.width = `${d.width - 14}px`;
-        plot.style.height = `${d.height}px`;
-
-        const footer = el("div", "bc-footer", panel);
-        const footerLeft = el("span", null, footer);
-        const footerRight = el("span", null, footer);
-        let nTop = 0, nSample = 0, nShown = 0;
-        for (let i = 0; i < n; i++) {
-            if (flags[i] & FLAG_TOP) nTop++;
-            if (flags[i] & FLAG_SAMPLE) nSample++;
-            if (flags[i] & FLAG_SHOWN) nShown++;
+        function showControls() {
+            rotateChip.textContent = "\u21bb rotate";
+            rotateChip.title = state.rotate && is3d() ? "Stop rotating" : "Rotate";
+            rotateChip.classList.toggle("bc-on", state.rotate && is3d());
+            rotateChip.disabled = !is3d();
+            colorChip.textContent = state.color === "pca" ? "color: position" : "color: activation";
         }
-        footerRight.textContent = `${nSample} sampled \u00b7 ${nTop} top \u00b7 ${nShown} in seqs`;
-        footerRight.title = `${n} points: a uniform sample of the block's ${d.nFire} firings, its top `
-            + "activations, and every token where it fires in the sequences shown.";
+
+        // ! Canvas
+        const W = d.width - 14, H = d.height;
+        const wrap = el("div", "bc-canvas-wrap", panel);
+        const canvas = el("canvas", "bc-canvas", wrap);
+        const dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.round(W * dpr);
+        canvas.height = Math.round(H * dpr);
+        canvas.style.width = `${W}px`;
+        canvas.style.height = `${H}px`;
+        const g2 = canvas.getContext("2d");
+        const tip = el("div", "bc-tip", wrap);
         const info = el("div", "bc-info", panel);
 
-        // ! Plot
-        const hoverText = Array.from({length: n}, (_, i) =>
-            `${escapeHtml(JSON.stringify(tokStr(ctx[i * w + h])))}  ||z|| ${acts[i].toFixed(2)}`);
-        const sizes = Array.from(flags, f => (f & FLAG_TOP ? 4 : 2.5));
-        const haloIdx = []; // the bold tokens of the sequences
-        for (let i = 0; i < n; i++) if (flags[i] & FLAG_BOLD) haloIdx.push(i);
+        // Display coordinates of the selected PCs (centred), colours and sizes
+        let X, Y, Z, colors, scale = 1;
+        const radii = Array.from(flags, f => (f & FLAG_TOP ? 2.8 : 2.0));
+        const sx = new Float32Array(n), sy = new Float32Array(n), depth = new Float32Array(n);
+        let order = new Uint32Array(n).map((_, i) => i);
 
-        function pointColors(cols) {
+        function prepare() {
+            const cols = state.axes.map(column);
+            const mean = cols.map(c => c.reduce((a, b) => a + b, 0) / n);
+            X = cols[0].map(v => v - mean[0]);
+            Y = cols.length > 1 ? cols[1].map(v => v - mean[1]) : new Float32Array(n);
+            Z = cols.length > 2 ? cols[2].map(v => v - mean[2]) : new Float32Array(n);
+            const r = new Float32Array(n);
+            for (let i = 0; i < n; i++) r[i] = Math.hypot(X[i], Y[i], Z[i]);
+            scale = 0.44 * Math.min(W, H) / Math.max(percentile(r, 0.98), 1e-9);
+            const th = theme();
             if (state.color === "act") {
                 let max = 0;
                 for (let i = 0; i < n; i++) max = Math.max(max, acts[i]);
-                return Array.from(acts, v => turbo(v / (max || 1)));
+                colors = Array.from(acts, v => turbo(v / (max || 1)));
+            } else {
+                // Position: each displayed PC drives one of red, green, blue, over a common span
+                const lows = cols.map(c => percentile(c, 0.01));
+                const span = Math.max(1e-12, ...cols.map((c, k) => percentile(c, 0.99) - lows[k]));
+                const ch = (k, i) => k < cols.length
+                    ? Math.round(255 * (th.pcaLo + th.pcaSpan * Math.min(1, Math.max(0, (cols[k][i] - lows[k]) / span))))
+                    : Math.round(255 * (th.pcaLo + th.pcaSpan * 0.5));
+                colors = Array.from({length: n}, (_, i) => `rgb(${ch(0, i)},${ch(1, i)},${ch(2, i)})`);
             }
-            // PCA position: each displayed PC drives one of red, green, blue, over a common span
-            const lo = cols.map(c => percentile(c, 0.01));
-            const span = Math.max(1e-12, ...cols.map((c, k) => percentile(c, 0.99) - lo[k]));
-            const ch = (c, k, i) => Math.round(255 * (0.25 + 0.75 * Math.min(1, Math.max(0, (c[i] - lo[k]) / span))));
-            return Array.from({length: n}, (_, i) =>
-                `rgb(${ch(cols[0], 0, i)},${ch(cols[1], 1, i)},${ch(cols[2], 2, i)})`);
+        }
+
+        function project() {
+            const yaw = is3d() ? state.yaw : 0, pitch = is3d() ? state.pitch : 0;
+            const cy = Math.cos(yaw), syw = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+            const s = scale * state.zoom, D = 3.5 * Math.min(W, H);
+            for (let i = 0; i < n; i++) {
+                const x1 = cy * X[i] + syw * Z[i];
+                const z1 = -syw * X[i] + cy * Z[i];
+                const y2 = cp * Y[i] - sp * z1;
+                const z2 = sp * Y[i] + cp * z1;
+                const persp = D / (D - z2 * s);
+                sx[i] = W / 2 + x1 * s * persp;
+                sy[i] = H / 2 - y2 * s * persp;
+                depth[i] = z2;
+            }
+            order.sort((a, b) => depth[a] - depth[b]); // far points first
         }
 
         function draw() {
-            dimChip.textContent = state.is3d ? "3D" : "2D";
-            dimChip.classList.toggle("bc-on", state.is3d);
-            colorChip.textContent = `color: ${state.color}`;
-            colorChip.classList.toggle("bc-on", state.color === "pca");
-            haloChip.classList.toggle("bc-on", state.halos);
-            selects[2].style.display = state.is3d ? "" : "none";
-
-            const cols = state.axes.map(column);
-            const [x, y, z] = cols;
-            const anchor = state.axes.map(a => d.origin[a]);
-            const pick = (arr, idx) => idx.map(i => arr[i]);
-            const traceType = state.is3d ? "scatter3d" : "scattergl";
-            const xyz = (idx) => state.is3d
-                ? {x: pick(x, idx), y: pick(y, idx), z: pick(z, idx)}
-                : {x: pick(x, idx), y: pick(y, idx)};
-            // A trace that is empty when first drawn can't be restyled in plotly's 3D scenes, so
-            // the halo and ring traces always have points (an invisible one when they are unused)
-            const atAnchor = state.is3d
-                ? {x: [anchor[0]], y: [anchor[1]], z: [anchor[2]]}
-                : {x: [anchor[0]], y: [anchor[1]]};
-            const all = Array.from({length: n}, (_, i) => i);
-            const showHalos = state.halos && haloIdx.length > 0;
-
-            const traces = [
-                {
-                    type: traceType, mode: "markers", ...xyz(all),
-                    marker: {size: sizes, color: pointColors(cols), line: {width: 0}},
-                    hovertext: hoverText, hoverinfo: "text",
-                },
-                {
-                    type: traceType, mode: "markers", ...(showHalos ? xyz(haloIdx) : atAnchor),
-                    marker: {size: state.is3d ? 6 : 8, symbol: "circle-open", color: "rgba(255,255,255,0.7)", line: {width: 1}},
-                    opacity: showHalos ? 1 : 0,
-                    hoverinfo: "skip",
-                },
-                {
-                    type: traceType, mode: "markers", ...atAnchor,
-                    marker: {size: 16, symbol: "circle-open", color: LIME, line: {width: 2}},
-                    opacity: 0,
-                    hoverinfo: "skip",
-                },
-            ];
-            // Axis lines from the point where the block's contribution is zero
-            let reach = 0;
-            for (const c of cols.slice(0, state.is3d ? 3 : 2)) reach = Math.max(reach, percentile(c, 0.99) - percentile(c, 0.01));
-            (state.is3d ? [0, 1, 2] : [0, 1]).forEach(k => {
-                const end = anchor.slice();
-                end[k] += 0.35 * reach;
-                const line = state.is3d
-                    ? {x: [anchor[0], end[0]], y: [anchor[1], end[1]], z: [anchor[2], end[2]]}
-                    : {x: [anchor[0], end[0]], y: [anchor[1], end[1]]};
-                traces.push({
-                    type: traceType, mode: "lines", ...line,
-                    line: {color: AXIS_COLORS[k], width: state.is3d ? 4 : 2},
-                    hoverinfo: "skip",
-                });
-            });
-
-            const axis = k => ({
-                title: {text: `PC${state.axes[k] + 1}`, font: {color: AXIS_COLORS[k], size: 11, family: MONO}},
-                color: "#8a909c",
-                gridcolor: "#262a33",
-                zerolinecolor: "#262a33",
-                tickfont: {size: 9, family: MONO},
-            });
-            const layout = {
-                paper_bgcolor: "#0d0f14",
-                plot_bgcolor: "#0d0f14",
-                margin: {l: state.is3d ? 0 : 40, r: state.is3d ? 0 : 10, t: state.is3d ? 0 : 10, b: state.is3d ? 0 : 35},
-                showlegend: false,
-                hovermode: "closest",
-                hoverlabel: {bgcolor: "#171a21", bordercolor: LIME, font: {family: MONO, size: 11, color: "#e5e7eb"}},
-                uirevision: `${state.axes.join(",")}|${state.is3d}`,
-                font: {family: MONO},
-            };
-            if (state.is3d) {
-                layout.scene = {
-                    bgcolor: "#0d0f14",
-                    aspectmode: "data",
-                    camera: {eye: {x: 1.35, y: 1.35, z: 0.95}},
-                    xaxis: {...axis(0), showbackground: false, showspikes: false},
-                    yaxis: {...axis(1), showbackground: false, showspikes: false},
-                    zaxis: {...axis(2), showbackground: false, showspikes: false},
-                };
-            } else {
-                layout.xaxis = axis(0);
-                layout.yaxis = {...axis(1), scaleanchor: "x"};
+            const th = theme();
+            project();
+            g2.setTransform(dpr, 0, 0, dpr, 0, 0);
+            g2.clearRect(0, 0, W, H);
+            g2.lineWidth = 0.6;
+            g2.strokeStyle = th.outline;
+            for (const i of order) {
+                g2.beginPath();
+                g2.arc(sx[i], sy[i], radii[i], 0, 2 * Math.PI);
+                g2.fillStyle = colors[i];
+                g2.fill();
+                g2.stroke();
             }
-            footerLeft.innerHTML = state.axes.slice(0, state.is3d ? 3 : 2)
-                .map((a, k) => `<span style="color:${AXIS_COLORS[k]}">PC${a + 1}</span> ${(100 * d.evr[a]).toFixed(1)}%`)
-                .join("  ");
-            Plotly.react(plot, traces, layout, {
-                displaylogo: false,
-                responsive: false,
-                modeBarButtons: state.is3d ? [["resetCameraDefault3d", "orbitRotation", "tableRotation"]] : [["zoom2d", "pan2d", "resetScale2d"]],
-            });
-            showSelected();
+            const sel = state.hovered >= 0 ? state.hovered : state.pinned;
+            if (sel >= 0) {
+                g2.beginPath();
+                g2.arc(sx[sel], sy[sel], 4, 0, 2 * Math.PI);
+                g2.fillStyle = colors[sel];
+                g2.fill();
+                g2.lineWidth = 2.5;
+                g2.strokeStyle = th.ring;
+                g2.beginPath();
+                g2.arc(sx[sel], sy[sel], 8, 0, 2 * Math.PI);
+                g2.stroke();
+                g2.lineWidth = 1;
+                g2.strokeStyle = th.ringInner;
+                g2.beginPath();
+                g2.arc(sx[sel], sy[sel], 6.2, 0, 2 * Math.PI);
+                g2.stroke();
+            }
         }
 
+        // Auto-rotate about the vertical axis, until the user drags or turns it off
+        let raf = 0, last = null;
+        function loop(now) {
+            raf = 0;
+            if (!canvas.isConnected || !state.rotate || !is3d()) { last = null; return; }
+            if (last !== null) state.yaw += ROTATE_SPEED * Math.min(0.1, (now - last) / 1000);
+            last = now;
+            draw();
+            raf = requestAnimationFrame(loop);
+        }
+        function startLoop() {
+            if (!raf && state.rotate && is3d() && canvas.isConnected) {
+                last = null;
+                raf = requestAnimationFrame(loop);
+            }
+        }
+        const redraw = () => { if (!raf) draw(); };
+
         // ! Linking: the hovered (else the pinned) point is ringed, described, and its tokens marked
-        function showSelected(scroll) {
-            const i = state.hovered >= 0 ? state.hovered : state.pinned;
-            if (plot.data) {
-                const at = i >= 0 ? state.axes.map(a => coords[i * B + a]) : state.axes.map(a => d.origin[a]);
-                const update = {x: [[at[0]]], y: [[at[1]]], opacity: i >= 0 ? 1 : 0};
-                if (state.is3d) update.z = [[at[2]]];
-                // Redrawing a 3D scene emits "plotly_unhover", which mustn't clear the hover
-                state.restyling = true;
-                const done = () => { state.restyling = false; };
-                Promise.resolve(Plotly.restyle(plot, update, [2])).then(done, done);
-            }
-
-            document.querySelectorAll(".token.bc-linked").forEach(t => t.classList.remove("bc-linked"));
-            if (i < 0) {
-                info.innerHTML = "Hover a point, or a token in the sequences, to link them. Click to pin.";
-                return;
-            }
-            const linked = document.querySelectorAll(`.token[data-pt="${i}"]`);
-            linked.forEach(t => t.classList.add("bc-linked"));
-            if (scroll && linked.length) linked[0].scrollIntoView({block: "nearest", inline: "nearest"});
-
-            const kinds = [];
-            if (flags[i] & FLAG_TOP) kinds.push("top");
-            if (flags[i] & FLAG_SAMPLE) kinds.push("sample");
-            if (flags[i] & FLAG_SHOWN) kinds.push(`in seqs (${linked.length}x${flags[i] & FLAG_BOLD ? ", bold" : ""})`);
+        function context(i) {
             const toks = [];
             for (let j = 0; j < w; j++) {
                 const s = escapeHtml(tokStr(ctx[i * w + j]));
                 toks.push(j === h ? `<span class="bc-ctx-tok">${s}</span>` : s);
             }
-            info.innerHTML = `${state.hovered < 0 ? "<span style='color:" + LIME + "'>pinned</span> \u00b7 " : ""}`
-                + `||z|| ${acts[i].toFixed(3)} \u00b7 prompt ${rows[i]}, pos ${positions[i]} \u00b7 ${kinds.join(", ")}`
-                + `<br><span class="bc-ctx">${toks.join("")}</span>`;
+            return toks.join("");
+        }
+        function showSelected(scroll) {
+            const i = state.hovered >= 0 ? state.hovered : state.pinned;
+            document.querySelectorAll(".token.bc-linked").forEach(t => t.classList.remove("bc-linked"));
+            if (i < 0) {
+                info.innerHTML = "";
+            } else {
+                const linked = document.querySelectorAll(`.token[data-pt="${i}"]`);
+                linked.forEach(t => t.classList.add("bc-linked"));
+                if (scroll && linked.length) linked[0].scrollIntoView({block: "nearest", inline: "nearest"});
+                info.innerHTML = `<span class="bc-ctx">${context(i)}</span> <span class="bc-num">${acts[i].toFixed(2)}</span>`;
+            }
+            redraw(); // drawing never calls back into the linking
         }
 
-        plot.addEventListener("mouseleave", () => window.BLOCK_CLOUD.hover(-1, true));
+        function nearest(px, py) {
+            let best = -1, bestD = 100; // within 10 px
+            for (let k = order.length - 1; k >= 0; k--) { // front points first
+                const i = order[k];
+                const dd = (sx[i] - px) ** 2 + (sy[i] - py) ** 2;
+                if (dd < bestD) { best = i; bestD = dd; }
+            }
+            return best;
+        }
+        function showTip(i, px, py) {
+            if (i < 0) { tip.style.display = "none"; return; }
+            tip.innerHTML = `${escapeHtml(tokStr(ctx[i * w + h]))} <span class="bc-num">${acts[i].toFixed(2)}</span>`;
+            tip.style.display = "block";
+            tip.style.left = `${Math.min(px + 12, W - 90)}px`;
+            tip.style.top = `${Math.max(py - 26, 0)}px`;
+        }
+
+        // Pointer: hover picks the nearest point, a drag rotates (and stops auto-rotate), a click pins.
+        // A drag is followed on the window, with the pointer captured, so it keeps working when the cursor
+        // leaves the panel or the window, and the view stays where the drag left it.
+        let drag = null;
+        const pos = e => {
+            const r = canvas.getBoundingClientRect();
+            return [e.clientX - r.left, e.clientY - r.top];
+        };
+        const inside = (px, py) => px >= 0 && py >= 0 && px < W && py < H;
+        function dragMove(e) {
+            if (!drag || e.pointerId !== drag.id) return;
+            if (e.pointerType === "mouse" && e.buttons === 0) { dragEnd({type: "missed", pointerId: drag.id}); return; } // a release we never saw
+            const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+            if (!drag.moved && Math.abs(dx) + Math.abs(dy) >= 5) {
+                drag.moved = true;
+                if (state.rotate) { state.rotate = false; showControls(); }
+                showTip(-1);
+                window.BLOCK_CLOUD.hover(-1, true); // linking pauses during a drag
+            }
+            if (drag.moved && is3d()) {
+                state.yaw = drag.yaw + dx * 0.01;
+                state.pitch = Math.max(-1.5, Math.min(1.5, drag.pitch + dy * 0.01));
+                redraw();
+            }
+        }
+        function dragEnd(e) {
+            if (!drag || (e.pointerId !== undefined && e.pointerId !== drag.id)) return;
+            const d = drag;
+            drag = null;
+            window.removeEventListener("pointermove", dragMove);
+            window.removeEventListener("pointerup", dragEnd);
+            window.removeEventListener("pointercancel", dragEnd);
+            document.documentElement.classList.remove("bc-dragging");
+            try { if (canvas.hasPointerCapture(d.id)) canvas.releasePointerCapture(d.id); } catch (err) { /* gone */ }
+            if (e.type !== "pointerup") return;
+            const [px, py] = pos(e);
+            if (!inside(px, py)) return;
+            const i = nearest(px, py);
+            if (!d.moved && i >= 0) {
+                window.BLOCK_CLOUD.pin(i, true); // a click (no drag) on a point
+            } else {
+                showTip(i, px, py);
+                window.BLOCK_CLOUD.hover(i, true); // linking resumes
+            }
+        }
+        canvas.addEventListener("pointerdown", e => {
+            if (drag) dragEnd({type: "missed", pointerId: drag.id});
+            if (e.button !== 0) return;
+            e.preventDefault(); // no text selection or native dragging
+            drag = {id: e.pointerId, x: e.clientX, y: e.clientY, yaw: state.yaw, pitch: state.pitch, moved: false};
+            try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* the window listeners still follow it */ }
+            document.documentElement.classList.add("bc-dragging");
+            window.addEventListener("pointermove", dragMove);
+            window.addEventListener("pointerup", dragEnd);
+            window.addEventListener("pointercancel", dragEnd);
+        });
+        canvas.addEventListener("lostpointercapture", dragEnd);
+        canvas.tabIndex = 0;
+        canvas.addEventListener("keydown", e => {
+            const k = {ArrowLeft: [-0.12, 0], ArrowRight: [0.12, 0], ArrowUp: [0, -0.12], ArrowDown: [0, 0.12]}[e.key];
+            if (!k || !is3d()) return;
+            e.preventDefault();
+            if (state.rotate) { state.rotate = false; showControls(); }
+            state.yaw += k[0];
+            state.pitch = Math.max(-1.5, Math.min(1.5, state.pitch + k[1]));
+            redraw();
+        });
+        if (window.ResizeObserver) new ResizeObserver(() => redraw()).observe(canvas);
+        canvas.addEventListener("pointermove", e => {
+            if (drag) return;
+            const [px, py] = pos(e);
+            const i = nearest(px, py);
+            showTip(i, px, py);
+            window.BLOCK_CLOUD.hover(i, true);
+        });
+        canvas.addEventListener("pointerleave", () => {
+            if (drag) return;
+            showTip(-1);
+            window.BLOCK_CLOUD.hover(-1, true);
+        });
+        canvas.addEventListener("wheel", e => {
+            e.preventDefault();
+            state.zoom = Math.max(0.3, Math.min(12, state.zoom * Math.exp(-e.deltaY * 0.0015)));
+            redraw();
+        }, {passive: false});
 
         window.BLOCK_CLOUD = {
             state,
             hover(i, fromPlot) {
                 // A hover ends only where it started (a token or the plot)
-                if (i < 0 && (state.hoverFromPlot !== fromPlot || (fromPlot && state.restyling))) return;
+                if (i < 0 && state.hoverFromPlot !== fromPlot) return;
                 if (i === state.hovered) return;
                 state.hovered = i;
-                state.hoverFromPlot = fromPlot;
+                state.hoverFromPlot = fromPlot && i >= 0;
                 showSelected(false);
             },
             pin(i, fromPlot) {
@@ -358,17 +545,17 @@
                 state.hovered = -1;
                 showSelected(fromPlot);
             },
+            restyle() {
+                prepare();
+                showTiles();
+                redraw();
+            },
         };
 
+        prepare();
+        showTiles();
+        showControls();
         draw();
-        plot.on("plotly_hover", ev => {
-            const p = ev.points && ev.points[0];
-            if (p && p.curveNumber === 0) window.BLOCK_CLOUD.hover(p.pointNumber, true);
-        });
-        plot.on("plotly_unhover", () => window.BLOCK_CLOUD.hover(-1, true));
-        plot.on("plotly_click", ev => {
-            const p = ev.points && ev.points[0];
-            if (p && p.curveNumber === 0) window.BLOCK_CLOUD.pin(p.pointNumber, true);
-        });
+        startLoop();
     });
 })();

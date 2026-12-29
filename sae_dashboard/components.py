@@ -799,7 +799,7 @@ class BlockCloudData:
     Arrays are stored as base64-encoded little-endian bytes, which is much smaller than JSON
     lists of floats:
         coords:     (n_points, block_size), float16 or float32 (``coords_dtype`` "f2" or "f4")
-        acts:       (n_points,) float32, the block's activation ||z|| at each point
+        acts:       (n_points,) float32, the block's activation at each point
         flags:      (n_points,) uint8, 1 = top activation, 2 = uniform sample, 4 = in the
                     sequences, 8 = a bold token in the sequences
         rows:       (n_points,) uint32, prompt index

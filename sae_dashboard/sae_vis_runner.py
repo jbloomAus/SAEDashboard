@@ -320,7 +320,8 @@ class SaeVisRunner:
             )
 
             if bsf:
-                self.retitle_bsf_histograms(acts_histograms, logits_histograms)
+                for hist in logits_histograms:
+                    hist.title = "LOGITS OF THE BLOCK'S<br>MEAN CONTRIBUTION DIRECTION"
 
             lap("histograms, logits tables")
             for i, feat in enumerate(features):
@@ -473,18 +474,6 @@ class SaeVisRunner:
         elif isinstance(exclude, (list, tuple)):
             ids |= {int(t) for t in exclude}
         return ids
-
-    @staticmethod
-    def retitle_bsf_histograms(
-        acts_histograms: list[ActsHistogramData],
-        logits_histograms: list[LogitsHistogramData],
-    ) -> None:
-        """Titles saying what a BSF block's activation and logits are."""
-        for hist in acts_histograms:
-            if hist.title is not None:
-                hist.title = hist.title.replace("ACTIVATIONS", "BLOCK NORM ||z||")
-        for hist in logits_histograms:
-            hist.title = "LOGITS OF THE BLOCK'S<br>MEAN CONTRIBUTION DIRECTION"
 
     def attach_block_clouds(
         self,

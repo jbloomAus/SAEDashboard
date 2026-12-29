@@ -2,7 +2,7 @@
 The block point cloud shown for each block of a block-sparse featurizer (BSF).
 
 A BSF is shown like an SAE whose features are its blocks: a block's activation on a token is the
-norm of its code, ``||z_g||``. On top of the standard panels, each block gets a point cloud of
+L2 norm of its code. On top of the standard panels, each block gets a point cloud of
 its decoder contributions ``z_g @ W_dec[g]`` (written in an orthonormal basis of the block's
 decoder span, then rotated onto the principal axes of a uniform sample of its firings) for:
 

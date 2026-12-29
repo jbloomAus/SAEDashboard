@@ -1,84 +1,171 @@
-/* Block point cloud (BSFs only): a dark panel, in the style of 3D embedding viewers */
+/* Block point cloud (BSFs only). Colours come from the theme variables in theme.css */
 .block-cloud {
     margin-bottom: 25px;
 }
 .block-cloud .bc-panel {
-    background: #0d0f14;
-    border: 1px solid #262a33;
+    background: var(--sae-panel-bg);
+    border: 1px solid var(--sae-border);
     border-radius: 6px;
-    color: #c9ced8;
-    font-family: Consolas, Menlo, Monaco, monospace;
+    color: var(--sae-fg);
     font-size: 11px;
     padding: 6px;
     white-space: normal;
 }
+/* PC tiles: one per principal component, with its share of variance and a histogram of the points */
+.block-cloud .bc-tiles {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(62px, 1fr));
+    gap: 4px;
+    max-height: 132px;
+    overflow-y: auto;
+    margin-bottom: 6px;
+}
+.block-cloud .bc-tile {
+    --tile-c: var(--sae-muted);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    background: var(--sae-panel-bg);
+    border: 1px solid var(--sae-border);
+    border-radius: 4px;
+    color: var(--sae-muted);
+    font-family: inherit;
+    font-size: 10px;
+    padding: 2px 4px 3px;
+    cursor: pointer;
+    text-align: left;
+}
+.block-cloud .bc-tile:hover {
+    border-color: var(--sae-muted);
+}
+.block-cloud .bc-tile.bc-on {
+    border-color: var(--tile-c);
+    background: color-mix(in srgb, var(--tile-c) 9%, var(--sae-panel-bg));
+    color: var(--sae-fg);
+}
+.block-cloud .bc-tile-head {
+    display: flex;
+    justify-content: space-between;
+    font-weight: 600;
+}
+.block-cloud .bc-tile-axis {
+    color: var(--tile-c);
+}
+.block-cloud .bc-tile-hist {
+    width: 100%;
+    height: 22px;
+    display: block;
+}
+.block-cloud .bc-tile-bars {
+    fill: var(--tile-c);
+    opacity: 0.85;
+}
+.block-cloud .bc-tile-zero {
+    stroke: var(--sae-muted);
+    stroke-width: 0.6;
+    stroke-dasharray: 2 2;
+    vector-effect: non-scaling-stroke;
+}
+.block-cloud .bc-tile-base {
+    stroke: var(--sae-border);
+    stroke-width: 1;
+    vector-effect: non-scaling-stroke;
+}
+.block-cloud .bc-tile-var {
+    font-variant-numeric: tabular-nums;
+}
+/* Controls */
 .block-cloud .bc-bar {
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
     gap: 4px;
     margin-bottom: 4px;
 }
-.block-cloud .bc-chip,
-.block-cloud select {
-    background: #171a21;
-    border: 1px solid #2c313c;
+.block-cloud .bc-chip {
+    background: var(--sae-chip-bg);
+    border: 1px solid var(--sae-border);
     border-radius: 3px;
-    color: #c9ced8;
+    color: var(--sae-fg);
     font-family: inherit;
-    font-size: 11px;
-    padding: 1px 5px;
+    font-size: 10px;
+    padding: 1px 6px;
     cursor: pointer;
 }
-.block-cloud select {
-    padding: 1px 2px;
-}
 .block-cloud .bc-chip.bc-on {
-    border-color: #a3e635;
-    color: #a3e635;
+    border-color: var(--sae-accent);
+    color: var(--sae-accent);
 }
-.block-cloud .bc-axis {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
+.block-cloud .bc-chip:disabled {
+    opacity: 0.45;
+    cursor: default;
 }
-.block-cloud .bc-axis-label {
-    font-weight: bold;
+/* The canvas and its hover tooltip */
+.block-cloud .bc-canvas-wrap {
+    position: relative;
 }
-.block-cloud .bc-plot {
-    border-radius: 4px;
-    overflow: hidden;
+.block-cloud .bc-canvas {
+    display: block;
+    cursor: grab;
+    touch-action: none;
 }
-.block-cloud .bc-footer {
-    display: flex;
-    justify-content: space-between;
-    gap: 8px;
-    color: #8a909c;
-    margin-top: 4px;
+.block-cloud .bc-canvas:active {
+    cursor: grabbing;
 }
+.block-cloud .bc-canvas:focus {
+    outline: none;
+}
+.block-cloud .bc-canvas:focus-visible {
+    outline: 1px dashed var(--sae-muted);
+}
+.block-cloud .bc-tip {
+    display: none;
+    position: absolute;
+    pointer-events: none;
+    background: var(--sae-panel-bg);
+    border: 1px solid var(--sae-border);
+    border-radius: 3px;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.15);
+    color: var(--sae-fg);
+    font-family: Consolas, Menlo, Monaco, monospace;
+    font-size: 11px;
+    padding: 1px 5px;
+    white-space: pre;
+}
+/* The hovered (else pinned) point's token in context, then its activation */
 .block-cloud .bc-info {
-    border-top: 1px solid #262a33;
+    border-top: 1px solid var(--sae-border);
     margin-top: 4px;
     padding-top: 4px;
-    min-height: 30px;
-    color: #8a909c;
+    min-height: 18px;
+    font-family: Consolas, Menlo, Monaco, monospace;
     overflow-wrap: anywhere;
 }
-.block-cloud .bc-info .bc-ctx {
-    color: #c9ced8;
+.block-cloud .bc-ctx {
     white-space: pre-wrap;
 }
-.block-cloud .bc-info .bc-ctx-tok {
-    background: #a3e635;
-    color: #0d0f14;
+.block-cloud .bc-ctx-tok {
+    background: var(--sae-ctx-bg);
+    color: var(--sae-ctx-fg);
     border-radius: 2px;
     font-weight: bold;
+}
+.block-cloud .bc-num {
+    color: var(--sae-muted);
+    font-size: 0.85em;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
 }
 /* Tokens in the sequences that have a point in the block cloud, and the linked token */
 .token[data-pt] {
     cursor: crosshair;
 }
 .token.bc-linked {
-    outline: 2px solid #65a30d;
+    outline: 2px solid var(--sae-link);
     outline-offset: 1px;
+}
+/* No text selection anywhere while the cloud is being dragged */
+html.bc-dragging,
+html.bc-dragging * {
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: grabbing;
 }

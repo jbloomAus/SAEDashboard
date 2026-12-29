@@ -1,0 +1,92 @@
+/* Light and dark themes. Light is the default look; the dark theme is switched on by the
+   `sae-dark` class on <html>, which the sun/moon button of BSF dashboards toggles. */
+:root {
+    --sae-page-bg: #fff;
+    --sae-panel-bg: #fff;
+    --sae-chip-bg: #f9fafb;
+    --sae-border: #e5e7eb;
+    --sae-fg: #1f2937;
+    --sae-muted: #6b7280;
+    --sae-accent: #2563eb;
+    --sae-link: #2563eb;
+    --sae-ctx-bg: #fde68a;
+    --sae-ctx-fg: #111827;
+}
+html.sae-dark {
+    --sae-page-bg: #0d1016;
+    --sae-panel-bg: #151922;
+    --sae-chip-bg: #1b2029;
+    --sae-border: #2c3340;
+    --sae-fg: #d7dbe3;
+    --sae-muted: #8e95a3;
+    --sae-accent: #93c5fd;
+    /* The sequences' tokens are drawn through the inverting filter below, which turns this into a light blue */
+    --sae-link: #1e40af;
+    --sae-ctx-bg: #facc15;
+    --sae-ctx-fg: #111827;
+    color-scheme: dark;
+}
+#sae-theme-toggle {
+    position: fixed;
+    top: 10px;
+    right: 14px;
+    z-index: 1001;
+    width: 28px;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    border: 1px solid var(--sae-border);
+    background: var(--sae-panel-bg);
+    color: var(--sae-fg);
+    cursor: pointer;
+    padding: 0;
+}
+#sae-theme-toggle:hover {
+    border-color: var(--sae-muted);
+}
+/* Dark versions of the standard dashboard's fixed colours */
+html.sae-dark body {
+    background-color: var(--sae-page-bg);
+    color: var(--sae-fg);
+}
+html.sae-dark .grid-container {
+    background-color: var(--sae-panel-bg);
+    border-color: var(--sae-border);
+    box-shadow: 0 5px 5px rgba(0, 0, 0, 0.6);
+}
+html.sae-dark table {
+    color: var(--sae-fg);
+}
+html.sae-dark table.table-left tr {
+    border-bottom-color: var(--sae-border);
+}
+html.sae-dark table code {
+    background-color: var(--sae-chip-bg);
+}
+html.sae-dark select {
+    background-color: var(--sae-chip-bg);
+    color: var(--sae-fg);
+}
+html.sae-dark .select::after {
+    background-color: var(--sae-border);
+    color: var(--sae-fg);
+}
+html.sae-dark .tooltip {
+    background-color: var(--sae-panel-bg);
+    color: var(--sae-fg);
+    box-shadow: 0 4px 8px rgba(0, 0, 0, 0.6);
+}
+/* Tokens and logit-table cells carry inline light backgrounds (activation and logit colours):
+   inverting lightness while keeping hue gives dark backgrounds with light text */
+html.sae-dark .token,
+html.sae-dark div.logits-table code {
+    filter: invert(0.9) hue-rotate(180deg);
+}
+html.sae-dark ::-webkit-scrollbar-track {
+    background: var(--sae-page-bg);
+}
+html.sae-dark ::-webkit-scrollbar-thumb {
+    background: #4b5260;
+}
