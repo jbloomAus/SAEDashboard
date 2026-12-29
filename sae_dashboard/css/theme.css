@@ -79,9 +79,11 @@ html.sae-dark .tooltip {
     box-shadow: 0 4px 8px rgba(0, 0, 0, 0.6);
 }
 /* Tokens and logit-table cells carry inline light backgrounds (activation and logit colours):
-   inverting lightness while keeping hue gives dark backgrounds with light text */
+   inverting lightness while keeping hue gives dark backgrounds with light text. The text must be
+   black before the filter, so it comes out light. */
 html.sae-dark .token,
 html.sae-dark div.logits-table code {
+    color: black;
     filter: invert(0.9) hue-rotate(180deg);
 }
 html.sae-dark ::-webkit-scrollbar-track {

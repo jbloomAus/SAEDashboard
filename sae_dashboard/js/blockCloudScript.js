@@ -9,7 +9,7 @@
             pcaLo: 0.1, pcaSpan: 0.75,   // darker PCA-RGB, so points read on white
             outline: "rgba(0,0,0,0.35)",
             ring: "#111827", ringInner: "#ffffff",
-            hist: {fg: "#444", grid: "#eee", line: "black"},
+            hist: {fg: "#444", grid: "#eee", line: "black", pos: "rgba(0,0,255,0.5)", neg: "rgba(255,0,0,0.5)"},
         },
         dark: {
             axes: ["#f87171", "#34d399", "#60a5fa"],
@@ -17,7 +17,7 @@
             pcaLo: 0.25, pcaSpan: 0.75,
             outline: "rgba(0,0,0,0.45)",
             ring: "#ffffff", ringInner: "#111827",
-            hist: {fg: "#c9ced8", grid: "#2c313c", line: "#e5e7eb"},
+            hist: {fg: "#c9ced8", grid: "#2c313c", line: "#e5e7eb", pos: "rgba(96,165,250,0.9)", neg: "rgba(248,113,113,0.9)"},
         },
     };
     const FLAG_TOP = 1;
@@ -99,6 +99,10 @@
                 "xaxis.zerolinecolor": t.grid, "yaxis.zerolinecolor": t.grid,
                 "shapes[0].line.color": t.line, "shapes[1].line.color": t.line,
             });
+            if (h.id.startsWith("histogram-logits") && h.data.length === 2) {
+                // Positive logits (blue) are trace 0, negative (red) trace 1
+                Plotly.restyle(h, {"marker.color": [t.pos, t.neg]}, [0, 1]);
+            }
         });
     }
     function setTheme(dark) {
