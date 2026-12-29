@@ -17,13 +17,12 @@ def is_bsf(sae: SAE) -> bool:  # type: ignore[type-arg]
     return isinstance(sae, BSF)
 
 
-def check_not_bsf(sae: object) -> None:
-    """Raises a clear error when a per-latent dashboard is asked to show a BSF."""
+def check_not_bsf(sae: object, what: str = "Per-latent dashboards") -> None:
+    """Raises a clear error when a pipeline that doesn't support BSFs is given one."""
     if isinstance(sae, BSF):
         raise NotImplementedError(
-            "Per-latent dashboards don't support block-sparse featurizers (BSFs): the "
-            "basis inside a BSF block is arbitrary. Use "
-            "sae_dashboard.block_dashboard.BlockDashboardRunner for block dashboards."
+            f"{what} don't support block-sparse featurizers (BSFs). The feature-centric "
+            "SaeVisRunner dashboard supports BSFs, with one feature per block."
         )
 
 
@@ -124,7 +123,16 @@ class BlockEncoder:
 
     @torch.no_grad()
     def encode(self, x: Tensor) -> Tensor:
-        """Codes of the selected blocks for inputs ``x`` of shape ``(n, d_in)``."""
+        """
+        Codes of the selected blocks for inputs ``x`` of shape ``(..., d_in)``, as a tensor
+        of shape ``(..., n_blocks, block_size)``. A block's activation is the norm of its code.
+        """
+        lead = x.shape[:-1]
+        return self._encode_flat(x.reshape(-1, x.shape[-1])).view(
+            *lead, self.n_blocks, self.block_size
+        )
+
+    def _encode_flat(self, x: Tensor) -> Tensor:
         x = x.to(self.device)
         if self.sliced:
             W_enc, b_enc, threshold = self._sliced_params()

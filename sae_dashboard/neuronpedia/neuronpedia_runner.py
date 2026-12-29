@@ -24,7 +24,7 @@ from transformers import (
     PreTrainedTokenizerBase,
 )
 
-from sae_dashboard.block_dashboard.bsf_utils import check_not_bsf
+from sae_dashboard.bsf.blocks import check_not_bsf
 from sae_dashboard.components_config import (
     ActsHistogramConfig,
     Column,

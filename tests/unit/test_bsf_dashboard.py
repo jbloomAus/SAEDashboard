@@ -1,0 +1,528 @@
+import base64
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from sae_lens.saes.jumprelu_bsf import JumpReLUBSF, JumpReLUBSFConfig
+from sae_lens.saes.topk_bsf import TopKBSF, TopKBSFConfig
+from transformer_lens import HookedTransformer
+
+from sae_dashboard.bsf import (
+    BlockEncoder,
+    block_latents,
+    check_not_bsf,
+    decoder_bases,
+    effective_W_dec,
+)
+from sae_dashboard.bsf.cloud import (
+    FLAG_BOLD,
+    FLAG_SHOWN,
+    FLAG_TOP,
+    BlockStats,
+    mean_directions,
+    sequence_token_positions,
+)
+from sae_dashboard.components import BlockCloudData
+from sae_dashboard.components_config import BlockCloudConfig, SequencesConfig
+from sae_dashboard.data_parsing_fns import get_prompt_data
+from sae_dashboard.data_writing_fns import save_feature_centric_vis
+from sae_dashboard.layout import SaeVisLayoutConfig
+from sae_dashboard.sae_vis_data import SaeVisConfig, SaeVisData
+from sae_dashboard.sae_vis_runner import SaeVisRunner
+
+HOOK = "blocks.0.hook_resid_post"
+D_IN = 64
+BLOCK_SIZE = 4
+N_BLOCKS = 12
+
+TEXTS = [
+    "Once upon a time there was a little girl named Lily. She loved to play outside.",
+    "The dog ran to the park and saw a big red ball. He was very happy.",
+    "Tom had a toy car. He liked to push it on the floor and make it go fast.",
+    "One day, the sun was shining and the birds were singing in the tall trees.",
+    "Mom said, 'Let's bake a cake!' Sue clapped her hands and smiled.",
+    "The cat sat on the mat and looked at the fish in the bowl.",
+]
+
+
+@pytest.fixture
+def bsf_tokens(model: HookedTransformer) -> torch.Tensor:
+    # Prompts of different lengths, so the padding (a special token) has to be ignored
+    return model.to_tokens(TEXTS)
+
+
+def _special_ids(model: HookedTransformer) -> list[int]:
+    assert model.tokenizer is not None
+    return list(model.tokenizer.all_special_ids)
+
+
+def _hook_acts(model: HookedTransformer, tokens: torch.Tensor) -> torch.Tensor:
+    _, cache = model.run_with_cache(tokens, names_filter=HOOK)
+    return cache[HOOK]
+
+
+def _make_jumprelu_bsf(
+    model: HookedTransformer, tokens: torch.Tensor, seed: int = 0
+) -> JumpReLUBSF:
+    torch.manual_seed(seed)
+    cfg = JumpReLUBSFConfig(
+        d_in=D_IN,
+        d_sae=N_BLOCKS * BLOCK_SIZE,
+        block_size=BLOCK_SIZE,
+        apply_b_dec_to_input=True,
+        dtype="float32",
+        device="cpu",
+    )
+    cfg.metadata.hook_name = HOOK
+    cfg.metadata.model_name = "tiny-stories-1M"
+    sae = JumpReLUBSF(cfg)
+    with torch.no_grad():
+        sae.W_enc.normal_(0, 0.3)
+        sae.W_dec.normal_(0, 0.2)
+        sae.b_enc.normal_(0, 0.05)
+        sae.b_dec.normal_(0, 0.05)
+        # Give block g a firing rate from about 70% down to about 5%
+        acts = _hook_acts(model, tokens)
+        valid = ~torch.isin(tokens, torch.tensor(_special_ids(model)))
+        pre = sae.process_sae_in(acts[valid]) @ sae.W_enc + sae.b_enc
+        norms = pre.view(len(pre), N_BLOCKS, BLOCK_SIZE).norm(dim=-1)
+        quantiles = torch.linspace(0.3, 0.95, N_BLOCKS)
+        sae.threshold.copy_(
+            torch.stack([norms[:, g].quantile(q) for g, q in enumerate(quantiles)])
+        )
+    return sae
+
+
+def _make_topk_bsf(rescale: bool = True, seed: int = 0) -> TopKBSF:
+    torch.manual_seed(seed)
+    cfg = TopKBSFConfig(
+        d_in=D_IN,
+        d_sae=N_BLOCKS * BLOCK_SIZE,
+        block_size=BLOCK_SIZE,
+        k=3,
+        rescale_acts_by_decoder_norm=rescale,
+        apply_b_dec_to_input=False,
+        dtype="float32",
+        device="cpu",
+    )
+    cfg.metadata.hook_name = HOOK
+    sae = TopKBSF(cfg)
+    with torch.no_grad():
+        sae.W_enc.normal_(0, 0.3)
+        sae.W_dec.normal_(0, 0.2)
+        sae.b_enc.normal_(0, 0.05)
+    return sae
+
+
+def _brute_force(
+    sae: JumpReLUBSF | TopKBSF, model: HookedTransformer, tokens: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Codes (n_seq, seq, n_blocks, block_size), contributions (..., d_in) and validity."""
+    acts = _hook_acts(model, tokens)
+    with torch.no_grad():
+        z = sae.encode(acts)[..., block_latents(sae)]
+        W = effective_W_dec(sae)[block_latents(sae)]  # (G, B, d_in)
+        contrib = torch.einsum("nsgb,gbd->nsgd", z, W)
+    valid = ~torch.isin(tokens, torch.tensor(_special_ids(model)))
+    return z, contrib, valid
+
+
+def _decode(b64: str, dtype: str) -> np.ndarray:
+    return np.frombuffer(base64.b64decode(b64), dtype=dtype)
+
+
+def _run(
+    sae: JumpReLUBSF | TopKBSF,
+    model: HookedTransformer,
+    tokens: torch.Tensor,
+    features: list[int] | None,
+    show_first_token: bool = False,
+    seq_cfg: SequencesConfig | None = None,
+) -> SaeVisData:
+    cfg = SaeVisConfig(
+        hook_point=HOOK,
+        features=features,  # type: ignore[arg-type]
+        minibatch_size_features=5,
+        minibatch_size_tokens=2,
+        ignore_tokens=set(_special_ids(model)),
+        show_first_token=show_first_token,
+        device="cpu",
+        dtype="float32",
+    )
+    if seq_cfg is not None:
+        cfg.feature_centric_layout.seq_cfg = seq_cfg
+    cfg.feature_centric_layout = cfg.feature_centric_layout.with_block_cloud(
+        BlockCloudConfig(n_points=40, n_top=8, coord_dtype="float32", context_half=2)
+    )
+    return SaeVisRunner(cfg).run(sae, model, tokens)
+
+
+# ------------------------------------------------------------------ encoding
+
+
+@pytest.mark.parametrize("apply_b_dec", [True, False])
+def test_sliced_jumprelu_encode_matches_full_encode(apply_b_dec: bool) -> None:
+    torch.manual_seed(0)
+    cfg = JumpReLUBSFConfig(
+        d_in=16, d_sae=40, block_size=5, apply_b_dec_to_input=apply_b_dec
+    )
+    sae = JumpReLUBSF(cfg)
+    with torch.no_grad():
+        sae.W_enc.normal_()
+        sae.b_enc.normal_()
+        sae.b_dec.normal_()
+        sae.threshold.uniform_(1.0, 4.0)
+    x = torch.randn(3, 70, 16)
+    full = sae.encode(x).view(3, 70, 8, 5)
+    assert 0 < (full != 0).float().mean() < 1
+    blocks = [6, 0, 3, 7]
+    encoder = BlockEncoder(sae, blocks)
+    assert encoder.sliced
+    torch.testing.assert_close(encoder.encode(x), full[:, :, blocks], rtol=0, atol=1e-6)
+
+
+def test_topk_encoder_gathers_full_encode_in_chunks() -> None:
+    sae = _make_topk_bsf()
+    x = torch.randn(50, D_IN)
+    full = sae.encode(x).view(50, N_BLOCKS, BLOCK_SIZE)
+    encoder = BlockEncoder(sae, [2, 9, 4], max_full_encode_elements=7 * sae.cfg.d_sae)
+    assert not encoder.sliced
+    torch.testing.assert_close(encoder.encode(x), full[:, [2, 9, 4]])
+
+
+@pytest.mark.parametrize("rescale", [True, False])
+def test_decoder_basis_coords_preserve_contribution_geometry(rescale: bool) -> None:
+    sae = _make_topk_bsf(rescale=rescale)
+    blocks = torch.tensor([1, 5, 11])
+    Q, R = decoder_bases(sae, blocks)
+    torch.testing.assert_close(
+        Q.transpose(1, 2) @ Q,
+        torch.eye(BLOCK_SIZE).expand(3, -1, -1),
+        atol=1e-5,
+        rtol=0,
+    )
+    z = torch.randn(30, 3, BLOCK_SIZE)
+    coords = torch.einsum("ngb,gcb->ngc", z, R)
+    latents = block_latents(sae)
+    for j, g in enumerate(blocks.tolist()):
+        # The contribution the BSF itself decodes, minus the bias
+        codes = torch.zeros(30, sae.cfg.d_sae)
+        codes[:, latents[g]] = z[:, j]
+        contrib = sae.decode(codes) - sae.b_dec
+        torch.testing.assert_close(coords[:, j] @ Q[j].T, contrib, atol=1e-5, rtol=0)
+
+
+def test_mean_directions_are_the_normalised_mean_contributions() -> None:
+    sae = _make_topk_bsf()
+    blocks = [3, 0, 7]
+    code_sum = torch.randn(3, BLOCK_SIZE, dtype=torch.float64)
+    dirs = mean_directions(sae, blocks, code_sum)
+    latents = block_latents(sae)
+    for j, g in enumerate(blocks):
+        codes = torch.zeros(1, sae.cfg.d_sae)
+        codes[0, latents[g]] = code_sum[j].float()
+        contrib = (sae.decode(codes) - sae.b_dec)[0]
+        torch.testing.assert_close(dirs[j], contrib / contrib.norm(), atol=1e-5, rtol=0)
+    assert mean_directions(sae, [1], torch.zeros(1, BLOCK_SIZE)).abs().sum() == 0
+
+
+# ------------------------------------------------------------------ block stats
+
+
+def _random_stream(
+    seed: int, n_batches: int = 4, b: int = 3, s: int = 20, G: int = 5
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    gen = torch.Generator().manual_seed(seed)
+    batches = []
+    for i in range(n_batches):
+        codes = torch.randn(b, s, G, 3, generator=gen)
+        codes *= (torch.rand(b, s, G, 1, generator=gen) < 0.4).float()
+        valid = torch.rand(b, s, generator=gen) > 0.1
+        rows = torch.arange(i * b, (i + 1) * b)
+        gidx = rows[:, None] * s + torch.arange(s)
+        batches.append((codes, valid, gidx))
+    return batches
+
+
+def test_block_stats_exact_top_k_counts_and_sample() -> None:
+    batches = _random_stream(0)
+    G = 5
+    stats = BlockStats(
+        n_blocks=G,
+        block_size=3,
+        n_top=6,
+        n_points=10,
+        device="cpu",
+        generator=torch.Generator().manual_seed(0),
+    )
+    for batch in batches:
+        stats.update(*batch)
+    res = stats.results()
+
+    codes = torch.cat([c for c, _, _ in batches])
+    valid = torch.cat([v for _, v, _ in batches])
+    act = codes.norm(dim=-1)
+    fire = (act > 0) & valid[..., None]
+    act = torch.where(fire, act, 0.0)
+    s = codes.shape[1]
+    for g in range(G):
+        flat = act[..., g].flatten()
+        n_fire = int(fire[..., g].sum())
+        assert res.n_fire[g] == n_fire
+        np.testing.assert_allclose(
+            res.code_sum[g],
+            (codes[..., g, :] * fire[..., g, None]).sum((0, 1)).numpy(),
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        top = flat.topk(6)
+        np.testing.assert_allclose(res.top_act[g], top.values.numpy(), rtol=1e-6)
+        assert sorted(res.top_gidx[g].tolist()) == sorted(top.indices.tolist())
+        for k, gi in enumerate(res.top_gidx[g].tolist()):
+            row, pos = divmod(gi, s)
+            np.testing.assert_allclose(
+                res.top_codes[g, k], codes[row, pos, g].numpy(), rtol=1e-6
+            )
+        # The uniform sample holds distinct firings with their own codes
+        kept = res.sample_key[g] < 1
+        assert kept.sum() == min(10, n_fire)
+        gidx = res.sample_gidx[g][kept]
+        assert len(set(gidx.tolist())) == len(gidx)
+        for k, gi in zip(np.nonzero(kept)[0], gidx.tolist()):
+            row, pos = divmod(gi, s)
+            assert fire[row, pos, g]
+            assert math.isclose(
+                res.sample_act[g, k], float(act[row, pos, g]), rel_tol=1e-6
+            )
+            np.testing.assert_allclose(
+                res.sample_codes[g, k], codes[row, pos, g].numpy(), rtol=1e-6
+            )
+
+
+def test_block_stats_sample_is_uniform_without_replacement() -> None:
+    # One block firing on 60 of 100 tokens, streamed in 4 minibatches: every firing should
+    # be kept with probability 15 / 60, whatever its activation.
+    s, n_rows = 25, 4
+    gen = torch.Generator().manual_seed(1)
+    fire = torch.zeros(n_rows * s, dtype=torch.bool)
+    fire[torch.randperm(n_rows * s, generator=gen)[:60]] = True
+    magnitude = torch.linspace(0.1, 10.0, n_rows * s)
+    codes = (magnitude * fire)[:, None, None].expand(-1, 1, 2).reshape(n_rows, s, 1, 2)
+    counts = torch.zeros(n_rows * s)
+    n_trials = 400
+    for trial in range(n_trials):
+        stats = BlockStats(
+            n_blocks=1,
+            block_size=2,
+            n_top=0,
+            n_points=15,
+            device="cpu",
+            generator=torch.Generator().manual_seed(trial),
+        )
+        for r in range(n_rows):
+            stats.update(
+                codes[r : r + 1],
+                torch.ones(1, s, dtype=torch.bool),
+                (r * s + torch.arange(s))[None],
+            )
+        res = stats.results()
+        gidx = res.sample_gidx[0][res.sample_key[0] < 1]
+        assert len(gidx) == 15 and len(set(gidx.tolist())) == 15
+        counts[gidx] += 1
+    freq = counts / n_trials
+    assert freq[~fire].sum() == 0
+    # Binomial sd is ~0.022; allow ~4.5 sd per token
+    assert (freq[fire] - 0.25).abs().max() < 0.1
+    # No bias towards strong firings
+    strong = fire & (magnitude > magnitude[fire].median())
+    assert abs(float(freq[strong].mean()) - 0.25) < 0.03
+
+
+# ------------------------------------------------------------------ end to end
+
+
+def _check_vis_data(
+    vis: SaeVisData,
+    sae: JumpReLUBSF | TopKBSF,
+    model: HookedTransformer,
+    tokens: torch.Tensor,
+    blocks: list[int],
+    show_first_token: bool,
+) -> None:
+    z, contrib, valid = _brute_force(sae, model, tokens)
+    norm = torch.where(valid[..., None], z.norm(dim=-1), 0.0)  # (n, s, G)
+    seq_len = tokens.shape[1]
+    layout = vis.cfg.feature_centric_layout
+    assert layout.seq_cfg is not None
+    buffer = layout.seq_cfg.buffer
+
+    def bold_j(seq) -> int:  # type: ignore[no-untyped-def]
+        return buffer[0] if buffer is not None else int(np.argmax(seq.feat_acts))
+
+    assert sorted(vis.feature_data_dict) == sorted(blocks)
+    for g in blocks:
+        fd = vis.feature_data_dict[g]
+        n_fire = int((norm[..., g] > 0).sum())
+
+        # The feature activation is the norm of the block's code (the statistics include
+        # ignored tokens, as for SAEs)
+        assert math.isclose(
+            vis.feature_stats.max[blocks.index(g)],
+            float(z[..., g, :].norm(dim=-1).max()),
+            rel_tol=1e-4,
+        )
+        n_linked = 0
+        bold_points: set[int] = set()
+        cloud = fd.block_cloud_data
+        assert isinstance(cloud, BlockCloudData)
+        assert cloud.block == g and cloud.n_fire == n_fire
+        rows = _decode(cloud.rows, "<u4").astype(np.int64)
+        positions = _decode(cloud.positions, "<u4").astype(np.int64)
+        for group in fd.sequence_data.seq_group_data:
+            for seq in group.seq_data:
+                pos = sequence_token_positions(seq, layout.seq_cfg, show_first_token)
+                assert len(seq.point_ids) == len(seq.token_ids)
+                for j, p in enumerate(pos):
+                    if not 0 <= p < seq_len:
+                        continue
+                    r = seq.original_index
+                    assert seq.token_ids[j] == int(tokens[r, p])
+                    assert math.isclose(
+                        seq.feat_acts[j], float(norm[r, p, g]), abs_tol=2e-4
+                    )
+                    k = seq.point_ids[j]
+                    assert (k >= 0) == (seq.feat_acts[j] > 0)
+                    if k >= 0:
+                        assert (rows[k], positions[k]) == (r, p)
+                        n_linked += 1
+                if seq.feat_acts[bold_j(seq)] > 0:
+                    bold_points.add(seq.point_ids[bold_j(seq)])
+        if n_fire:
+            assert n_linked > 0
+
+        # Points sit at the block's contributions: distances from the origin are their norms
+        n_bold = len(bold_points)
+        n = cloud.n_points
+        coords = _decode(cloud.coords, "<f4").reshape(n, BLOCK_SIZE)
+        acts = _decode(cloud.acts, "<f4")
+        flags = _decode(cloud.flags, "u1")
+        ctx = _decode(cloud.context, "<i4").reshape(n, 2 * cloud.context_half + 1)
+        assert len(set(zip(rows.tolist(), positions.tolist()))) == n
+        want = contrib[rows, positions, g].numpy()
+        np.testing.assert_allclose(
+            np.linalg.norm(coords - np.array(cloud.origin), axis=1),
+            np.linalg.norm(want, axis=1),
+            rtol=1e-4,
+            atol=1e-5,
+        )
+        np.testing.assert_allclose(acts, norm[rows, positions, g].numpy(), rtol=1e-4)
+        assert (acts > 0).all()
+        np.testing.assert_array_equal(
+            ctx[:, cloud.context_half], tokens[rows, positions].numpy()
+        )
+        # Exact top activations, and the shown tokens are flagged
+        top = np.sort(acts[(flags & FLAG_TOP) > 0])[::-1]
+        np.testing.assert_allclose(
+            top, norm[..., g].flatten().topk(len(top)).values.numpy(), rtol=1e-4
+        )
+        assert len(top) == min(8, n_fire)
+        assert ((flags & FLAG_SHOWN) > 0).sum() <= n_linked
+        assert ((flags & FLAG_BOLD) > 0).sum() == n_bold
+        assert (((flags & FLAG_BOLD) == 0) | ((flags & FLAG_SHOWN) > 0)).all()
+        if n:
+            assert math.isclose(sum(cloud.explained_variance_ratio), 1.0, rel_tol=1e-4)
+
+
+def test_bsf_dashboard_end_to_end_jumprelu(
+    model: HookedTransformer, bsf_tokens: torch.Tensor, tmp_path: Path
+) -> None:
+    sae = _make_jumprelu_bsf(model, bsf_tokens)
+    blocks = [0, 3, 5, 7, 9, 11, 1]
+    vis = _run(sae, model, bsf_tokens, blocks)
+    _check_vis_data(vis, sae, model, bsf_tokens, blocks, show_first_token=False)
+
+    # The single-direction panels use each block's mean contribution
+    hist = vis.feature_data_dict[3].logits_histogram_data
+    assert hist.title is not None and "MEAN CONTRIBUTION" in hist.title
+
+    out = tmp_path / "bsf.html"
+    save_feature_centric_vis(vis, out)
+    html = out.read_text()
+    assert "blockCloudData" in html and "block-cloud-0" in html
+    assert "BLOCK POINT CLOUD" in html and "data-pt" in html
+
+
+@pytest.mark.parametrize("show_first_token", [False, True])
+@pytest.mark.parametrize("buffer", [(3, 2), None])
+def test_bsf_dashboard_links_tokens_for_all_sequence_layouts(
+    model: HookedTransformer,
+    bsf_tokens: torch.Tensor,
+    show_first_token: bool,
+    buffer: tuple[int, int] | None,
+) -> None:
+    sae = _make_topk_bsf(rescale=True)
+    blocks = [2, 6, 10]
+    seq_cfg = SequencesConfig(
+        buffer=buffer,
+        top_acts_group_size=4,
+        n_quantiles=3,
+        quantile_group_size=2,
+        keep_first_token=buffer is None,
+    )
+    vis = _run(
+        sae,
+        model,
+        bsf_tokens,
+        blocks,
+        show_first_token=show_first_token,
+        seq_cfg=seq_cfg,
+    )
+    _check_vis_data(vis, sae, model, bsf_tokens, blocks, show_first_token)
+
+
+def test_bsf_dashboard_defaults_to_all_blocks(
+    model: HookedTransformer, bsf_tokens: torch.Tensor
+) -> None:
+    sae = _make_topk_bsf()
+    cfg = SaeVisConfig(hook_point=HOOK, features=None, device="cpu")  # type: ignore[arg-type]
+    assert SaeVisRunner(cfg).handle_features(None, sae) == list(range(N_BLOCKS))
+
+
+def test_block_cloud_layout() -> None:
+    layout = SaeVisLayoutConfig.default_feature_centric_layout()
+    assert layout.block_cloud_cfg is None
+    with_cloud = layout.with_block_cloud()
+    assert isinstance(with_cloud.block_cloud_cfg, BlockCloudConfig)
+    names = [type(c).__name__ for col in with_cloud.columns.values() for c in col]
+    assert names.index("BlockCloudConfig") == names.index("SequencesConfig") - 1
+    assert with_cloud.with_block_cloud() is with_cloud
+
+
+def test_block_cloud_needs_a_bsf(
+    model: HookedTransformer, bsf_tokens: torch.Tensor
+) -> None:
+    from sae_lens import SAE, StandardSAEConfig
+
+    sae = SAE.from_dict(
+        StandardSAEConfig(d_in=D_IN, d_sae=8, dtype="float32", device="cpu").to_dict()
+    )
+    cfg = SaeVisConfig(hook_point=HOOK, features=[0], device="cpu")
+    cfg.feature_centric_layout = cfg.feature_centric_layout.with_block_cloud()
+    with pytest.raises(ValueError, match="only available for BSFs"):
+        SaeVisRunner(cfg).run(sae, model, bsf_tokens)
+
+
+def test_unsupported_bsf_pipelines_raise(
+    model: HookedTransformer, bsf_tokens: torch.Tensor
+) -> None:
+    sae = _make_topk_bsf()
+    with pytest.raises(NotImplementedError, match="block-sparse"):
+        check_not_bsf(sae)
+    vis = _run(sae, model, bsf_tokens, [0, 1])
+    with pytest.raises(NotImplementedError, match="Prompt-centric"):
+        get_prompt_data(vis, "The cat sat on the mat", num_top_features=2)
+    cfg = SaeVisConfig(hook_point=HOOK, features=[0], device="cpu", use_dfa=True)
+    with pytest.raises(NotImplementedError, match="DFA"):
+        SaeVisRunner(cfg).run(sae, model, bsf_tokens)

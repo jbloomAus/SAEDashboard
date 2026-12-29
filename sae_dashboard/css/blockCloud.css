@@ -1,0 +1,84 @@
+/* Block point cloud (BSFs only): a dark panel, in the style of 3D embedding viewers */
+.block-cloud {
+    margin-bottom: 25px;
+}
+.block-cloud .bc-panel {
+    background: #0d0f14;
+    border: 1px solid #262a33;
+    border-radius: 6px;
+    color: #c9ced8;
+    font-family: Consolas, Menlo, Monaco, monospace;
+    font-size: 11px;
+    padding: 6px;
+    white-space: normal;
+}
+.block-cloud .bc-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    margin-bottom: 4px;
+}
+.block-cloud .bc-chip,
+.block-cloud select {
+    background: #171a21;
+    border: 1px solid #2c313c;
+    border-radius: 3px;
+    color: #c9ced8;
+    font-family: inherit;
+    font-size: 11px;
+    padding: 1px 5px;
+    cursor: pointer;
+}
+.block-cloud select {
+    padding: 1px 2px;
+}
+.block-cloud .bc-chip.bc-on {
+    border-color: #a3e635;
+    color: #a3e635;
+}
+.block-cloud .bc-axis {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+}
+.block-cloud .bc-axis-label {
+    font-weight: bold;
+}
+.block-cloud .bc-plot {
+    border-radius: 4px;
+    overflow: hidden;
+}
+.block-cloud .bc-footer {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    color: #8a909c;
+    margin-top: 4px;
+}
+.block-cloud .bc-info {
+    border-top: 1px solid #262a33;
+    margin-top: 4px;
+    padding-top: 4px;
+    min-height: 30px;
+    color: #8a909c;
+    overflow-wrap: anywhere;
+}
+.block-cloud .bc-info .bc-ctx {
+    color: #c9ced8;
+    white-space: pre-wrap;
+}
+.block-cloud .bc-info .bc-ctx-tok {
+    background: #a3e635;
+    color: #0d0f14;
+    border-radius: 2px;
+    font-weight: bold;
+}
+/* Tokens in the sequences that have a point in the block cloud, and the linked token */
+.token[data-pt] {
+    cursor: crosshair;
+}
+.token.bc-linked {
+    outline: 2px solid #65a30d;
+    outline-offset: 1px;
+}

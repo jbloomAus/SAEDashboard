@@ -8,6 +8,7 @@ from torch import Tensor
 from transformer_lens import HookedTransformer
 from transformer_lens.utilities import to_numpy
 
+from sae_dashboard.bsf.blocks import check_not_bsf
 from sae_dashboard.components import LogitsTableData, SequenceData
 from sae_dashboard.sae_vis_data import SaeVisData
 from sae_dashboard.transformer_lens_wrapper import (
@@ -395,6 +396,7 @@ def get_prompt_data(
     feature_idx = list(sae_vis_data.feature_data_dict.keys())
     encoder = sae_vis_data.encoder
     assert isinstance(encoder, SAE)  # for type narrowing
+    check_not_bsf(encoder, "Prompt-centric dashboards")
     model = sae_vis_data.model
     assert isinstance(model, HookedTransformer)  # for type narrowing
     cfg = sae_vis_data.cfg

@@ -7,6 +7,7 @@ from rich.tree import Tree
 from sae_dashboard.components_config import (
     ActsHistogramConfig,
     BaseComponentConfig,
+    BlockCloudConfig,
     Column,
     FeatureTablesConfig,
     LogitsHistogramConfig,
@@ -60,6 +61,7 @@ class SaeVisLayoutConfig:
     logits_table_cfg: LogitsTableConfig | None = None
     feature_tables_cfg: FeatureTablesConfig | None = None
     prompt_cfg: PromptConfig | None = None
+    block_cloud_cfg: BlockCloudConfig | None = None
 
     def __init__(self, columns: list[Column], height: int = 750):
         """
@@ -99,6 +101,8 @@ class SaeVisLayoutConfig:
                     self.logits_table_cfg = comp
                 case "FeatureTables":
                     self.feature_tables_cfg = comp
+                case "BlockCloud":
+                    self.block_cloud_cfg = comp
                 case _:
                     raise ValueError(f"Unknown component name {comp_name}")
 
@@ -190,6 +194,33 @@ class SaeVisLayoutConfig:
             ],
             height=750,
         )
+
+    @classmethod
+    def default_bsf_feature_centric_layout(cls) -> "SaeVisLayoutConfig":
+        """The default feature-centric layout plus the block point cloud, for BSFs."""
+        return cls.default_feature_centric_layout().with_block_cloud()
+
+    def with_block_cloud(
+        self, block_cloud_cfg: BlockCloudConfig | None = None
+    ) -> "SaeVisLayoutConfig":
+        """
+        This layout with a block point cloud column (for BSFs) inserted just before the
+        sequences, so that tokens and their points are on screen together. Returns the layout
+        unchanged if it already has a block point cloud.
+        """
+        if self.block_cloud_cfg is not None:
+            return self
+        columns = [self.columns[k] for k in sorted(self.columns)]
+        at = next(
+            (
+                k
+                for k, col in enumerate(columns)
+                if any(isinstance(c, SequencesConfig) for c in col)
+            ),
+            len(columns),
+        )
+        columns.insert(at, Column(block_cloud_cfg or BlockCloudConfig()))
+        return SaeVisLayoutConfig(columns=columns, height=self.height)
 
     @classmethod
     def default_prompt_centric_layout(cls) -> "SaeVisLayoutConfig":

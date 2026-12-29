@@ -17,7 +17,7 @@ This codebase was originally designed to replicate Anthropic's sparse autoencode
 - Faster large runs: per-feature stats are computed for whole feature batches, with opt-in `--activation-cache-gpu-gb` (keep model activations on the GPU between feature batches) and `--corrcoef-device` (correlations on the GPU)
 - Vector and neuron dashboards: `sae_dashboard.neuronpedia.neuronpedia_vector_runner` for steering/probe vectors at any hook point, and `sae_dashboard.neuronpedia.neuronpedia_neuron_runner` for model neurons by index
 - Looped transformers (e.g. Inkling 2 Mini) and MoE expert-neuron dashboards; see [docs/inkling2-mini.md](docs/inkling2-mini.md)
-- Block dashboards for block-sparse featurizers (BSFs): a 3D point cloud per block linked to the tokens it fires on; see [docs/block-dashboard.md](docs/block-dashboard.md)
+- Block-sparse featurizers (BSFs): one feature per block, plus a 3D point cloud per block linked to the tokens it fires on; see [Block-Sparse Featurizers (BSFs)](#block-sparse-featurizers-bsfs)
 
 ## Installation
 
@@ -187,26 +187,30 @@ See `scripts/generate_transcoder_dashboards_test.py` for a full example.
 
 ## Block-Sparse Featurizers (BSFs)
 
-A BSF (SAELens 6.61+) groups its latents into blocks, and the basis inside a block is arbitrary, so BSFs get a block-level dashboard instead of per-latent ones. For each block it draws a point cloud of the block's decoder contributions on a uniform sample of the tokens it fires on (plus its top activations), with selectable principal axes, linked both ways to the tokens' contexts. Block data is stored in a compact binary format, and the output is a static site:
+A BSF (SAELens 6.61+) is an SAE whose latents are grouped into blocks. `SaeVisRunner` shows a BSF like any other SAE, with one feature per block: a block's activation on a token is its firing magnitude, the L2 norm of the block's code `||z_g||`, and every standard panel (feature selector, tables, activation histogram, logits, top activations and quantile sequences) uses it. Panels that need a single direction (neuron alignment, logits) use the block's mean decoder contribution over its firings.
+
+For BSFs the layout gets one more panel, the block point cloud: a 3D plot of the block's decoder contributions on a uniform sample of the tokens it fires on, its exact top activations and every token where it fires in the sequences shown. It opens on the top three principal components, any of which can be chosen for each axis (with their share of variance), and can switch to 2D, colour points by position (each displayed PC drives red, green or blue) or by activation, and ring the sequences' bold tokens. Hovering a token in the sequences highlights its point, and hovering or clicking a point shows its token in context and highlights it in the sequences. The cloud's arrays are stored as base64 typed arrays (float16 coordinates by default), not JSON lists of floats.
 
 ```python
-from sae_dashboard.block_dashboard import BlockDashboardConfig, BlockDashboardRunner
+from sae_dashboard.components_config import BlockCloudConfig
+from sae_dashboard.data_writing_fns import save_feature_centric_vis
+from sae_dashboard.sae_vis_data import SaeVisConfig
+from sae_dashboard.sae_vis_runner import SaeVisRunner
 
-cfg = BlockDashboardConfig(blocks=[404, 17, 9000], n_points=4000, n_top=100)
-data = BlockDashboardRunner(cfg).run(bsf, model, tokens)  # tokens: (n_prompts, seq_len)
-data.save("bsf_dashboard")  # view with: python -m http.server -d bsf_dashboard
-```
-
-In the viewer, "Fit axes to → Tokens matching…" refits the axes to the points whose token matches a regular expression (with Show → "Matching tokens" to hide the rest), and "Token centroids" marks the mean position of the most frequent tokens. Preset views for chosen blocks can be set from Python, and a block opens in its first one:
-
-```python
-cfg = BlockDashboardConfig(
-    blocks=[404, 17, 9000],
-    views={404: [{"name": "Months ring", "fit_tokens": "^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)", "axes": [2, 3], "show": "matching", "centroids": True}]},
+cfg = SaeVisConfig(
+    hook_point=bsf.cfg.metadata.hook_name,
+    features=[404, 17, 9000],  # block ids (default: all blocks)
+    ignore_tokens=set(tokenizer.all_special_ids),
 )
+# Optional: the block cloud is added to the layout automatically for BSFs, with these defaults
+cfg.feature_centric_layout = cfg.feature_centric_layout.with_block_cloud(
+    BlockCloudConfig(n_points=2000, n_top=100, context_half=4, coord_dtype="float16")
+)
+data = SaeVisRunner(cfg).run(encoder=bsf, model=model, tokens=tokens)
+save_feature_centric_vis(sae_vis_data=data, filename="bsf_dashboard.html")
 ```
 
-See [docs/block-dashboard.md](docs/block-dashboard.md) for a full example, the options, the viewer's tools and the file format.
+`n_points` sets the size of each block's uniform sample and `n_top` how many top activations are added; more points make a bigger file (about 100 bytes per point). The prompt-centric view, DFA and the Neuronpedia runner don't support BSFs.
 
 ## Configuration Options
 

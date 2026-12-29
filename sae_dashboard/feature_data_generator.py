@@ -10,6 +10,8 @@ from sae_lens.config import DTYPE_MAP as DTYPES
 from torch import Tensor, nn
 from tqdm.auto import tqdm
 
+from sae_dashboard.bsf.blocks import BlockEncoder, is_bsf
+from sae_dashboard.bsf.cloud import BlockStats, mean_directions
 from sae_dashboard.dfa_calculator import DFACalculator
 from sae_dashboard.huggingface_model_wrapper import (
     HuggingFaceModelWrapper,
@@ -24,7 +26,11 @@ from sae_dashboard.transformer_lens_wrapper import (
     TransformerLensWrapper,
     to_resid_direction,
 )
-from sae_dashboard.utils_fns import MAX_QUANTILE, RollingCorrCoef
+from sae_dashboard.utils_fns import (
+    MAX_QUANTILE,
+    RollingCorrCoef,
+    get_ignore_tokens_mask,
+)
 
 Arr = np.ndarray
 
@@ -64,6 +70,15 @@ class FeatureDataGenerator:
         self.model = model
         self.encoder = encoder
         self.token_minibatches = self.batch_tokens(tokens)
+
+        # Block-sparse featurizers (BSFs) are shown with one feature per block: a block's
+        # activation is the norm of its code. `get_feature_data` leaves the block point cloud
+        # statistics of the last feature batch here.
+        self.is_bsf = is_bsf(encoder)
+        self.block_encoder: BlockEncoder | None = None
+        self.block_stats: BlockStats | None = None
+        if self.is_bsf and cfg.use_dfa:
+            raise NotImplementedError("DFA is not supported for BSFs")
 
         # DFA is supported for TransformerLens and interp-engine models
         if cfg.use_dfa:
@@ -124,22 +139,29 @@ class FeatureDataGenerator:
             indices=feature_indices, with_self=True, device=corrcoef_device
         )
 
-        # Get encoder & decoder directions
-        feature_out_dir = self.encoder.W_dec[feature_indices]  # [feats d_autoencoder]
-
-        # Use appropriate to_resid_direction function based on model wrapper type
-        if isinstance(self.model, HuggingFaceModelWrapper):
-            feature_resid_dir = to_resid_direction_hf(
-                feature_out_dir, self.model
-            )  # [feats d_model]
-        elif isinstance(self.model, InterpEngineWrapper):
-            feature_resid_dir = to_resid_direction_ie(
-                feature_out_dir, self.model
-            )  # [feats d_model]
+        # Get encoder & decoder directions. For BSFs, each block's direction is its mean
+        # contribution, which is only known after the pass over the tokens.
+        block_encoder: BlockEncoder | None = None
+        block_stats: BlockStats | None = None
+        if self.is_bsf:
+            block_encoder = BlockEncoder(self.encoder, feature_indices)  # type: ignore[arg-type]
+            cloud_cfg = self.cfg.feature_centric_layout.block_cloud_cfg
+            generator = torch.Generator(device=block_encoder.device)
+            generator.manual_seed(self.cfg.seed or 0)
+            block_stats = BlockStats(
+                n_blocks=len(feature_indices),
+                block_size=block_encoder.block_size,
+                n_top=cloud_cfg.n_top if cloud_cfg else 0,
+                n_points=cloud_cfg.n_points if cloud_cfg else 0,
+                device=block_encoder.device,
+                generator=generator,
+            )
+            feature_out_dir = feature_resid_dir = torch.empty(0)  # set after the pass
         else:
-            feature_resid_dir = to_resid_direction(
-                feature_out_dir, self.model  # type: ignore
-            )  # [feats d_model]
+            feature_out_dir = self.encoder.W_dec[
+                feature_indices
+            ]  # [feats d_autoencoder]
+            feature_resid_dir = self._resid_dir(feature_out_dir)  # [feats d_model]
 
         # ! Compute & concatenate together all feature activations & post-activation function values
         for i, minibatch in enumerate(self.token_minibatches):
@@ -151,8 +173,15 @@ class FeatureDataGenerator:
                 self.encoder.device
             )  # make sure acts are on the correct device
 
+            codes: Tensor | None = None
+            if block_encoder is not None:
+                # BSFs: a block's activation is the norm of its code
+                codes = block_encoder.encode(
+                    primary_acts
+                )  # [batch seq feats block_size]
+                feature_acts = codes.norm(dim=-1).to(DTYPES[self.cfg.dtype])
             # For TopK, compute all activations first, then select features
-            if self.encoder.cfg.architecture() in ["topk", "batchtopk", "temporal"]:
+            elif self.encoder.cfg.architecture() in ["topk", "batchtopk", "temporal"]:
                 # Get all features' activations
                 all_features_acts = self.encoder.encode(primary_acts)
                 # Then select only the features we're interested in
@@ -171,6 +200,7 @@ class FeatureDataGenerator:
             # Mirrors dictionary_learning's `remove_high_norm` handling for
             # models (e.g. Qwen) with random high-norm activation sinks.
             # Ref: https://github.com/saprmarks/dictionary_learning/blob/main/dictionary_learning/pytorch_buffer.py#L220
+            high_norm_mask: Tensor | None = None
             if self.cfg.ignore_high_activation_norm_multiple is not None:
                 norms_bs = primary_acts.norm(dim=-1)  # [batch, seq]
                 median_norm = norms_bs.median()
@@ -197,6 +227,18 @@ class FeatureDataGenerator:
                 corrcoef_neurons=corrcoef_neurons,
                 corrcoef_encoder=corrcoef_encoder,
             )
+
+            if block_stats is not None and codes is not None:
+                valid = get_ignore_tokens_mask(
+                    minibatch, self.cfg.ignore_tokens, self.cfg.ignore_positions
+                ).to(codes.device)
+                if high_norm_mask is not None:
+                    valid &= ~high_norm_mask.to(codes.device)
+                b, s = minibatch.shape
+                rows = torch.arange(b, device=codes.device) + prompt_offset
+                gidx = rows[:, None] * s + torch.arange(s, device=codes.device)
+                block_stats.update(codes, valid, gidx)
+                del codes
 
             if all_feat_acts is None:
                 all_feat_acts = torch.empty(
@@ -244,6 +286,14 @@ class FeatureDataGenerator:
 
         assert all_feat_acts is not None and prompt_offset == n_prompts_total
 
+        if block_stats is not None:
+            feature_out_dir = mean_directions(
+                self.encoder, feature_indices, block_stats.code_sum
+            )  # [feats d_in]
+            feature_resid_dir = self._resid_dir(feature_out_dir)
+        self.block_encoder = block_encoder
+        self.block_stats = block_stats
+
         return (
             all_feat_acts,
             torch.tensor([]),  # all_resid_post, no longer used
@@ -252,6 +302,22 @@ class FeatureDataGenerator:
             corrcoef_neurons,
             corrcoef_encoder,
             all_dfa_results,
+        )
+
+    def _resid_dir(self, feature_out_dir: Tensor) -> Tensor:
+        """The residual-stream directions of decoder directions at the encoder's hook."""
+        if isinstance(self.model, HuggingFaceModelWrapper):
+            return to_resid_direction_hf(feature_out_dir, self.model)
+        if isinstance(self.model, InterpEngineWrapper):
+            return to_resid_direction_ie(feature_out_dir, self.model)
+        return to_resid_direction(feature_out_dir, self.model)  # type: ignore
+
+    @torch.inference_mode()
+    def primary_acts(self, tokens: Tensor) -> Tensor:
+        """Activations at the encoder's hook for a batch of tokens (no caching)."""
+        acts = self.model.forward(tokens.to("cpu"), return_logits=False)  # type: ignore
+        return acts[self.model.activation_config.primary_hook_point].to(  # type: ignore
+            self.encoder.device
         )
 
     @torch.inference_mode()

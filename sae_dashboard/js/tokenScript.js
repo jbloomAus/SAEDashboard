@@ -23,7 +23,7 @@ function removeLineHistogram(histogramID, shapeIndex) {
 }
 
 function generateTokHtmlElement(
-    parent, tok, tokID, uColor, bgColor, isBold, featAct, tokenLogit, lossEffect, posToks, posVal, negToks, negVal, permanentLine, hide, idSuffix,
+    parent, tok, tokID, uColor, bgColor, isBold, featAct, tokenLogit, lossEffect, posToks, posVal, negToks, negVal, permanentLine, hide, idSuffix, pointID,
 ) {
     // Figure out if previous token was active (this affects the construction of the tooltip)
     let prevTokenActive = posToks.length + negToks.length > 0;
@@ -37,12 +37,17 @@ function generateTokHtmlElement(
     let histogramLogitsID = `histogram-logits-${idSuffix}`;
 
     // Put actual token in the tokenSpan object (i.e. the thing we see without hovering)    
-    tokenSpan.append("span")
+    let tokenInner = tokenSpan.append("span")
         .attr("class", "token")
         .style("background-color", bgColor)
         .style("border-bottom", `4px solid ${uColor}`)
         .style("font-weight", isBold ? "bold" : "normal")
         .text(tok);
+
+    // For BSFs: the index of this token's point in the block point cloud, which links the two
+    if (pointID !== undefined && pointID >= 0) {
+        tokenInner.attr("data-pt", pointID);
+    }
 
     // If hide is true, then we just show a box saying "no information was calculated for this token"
     if (hide) {
@@ -207,6 +212,7 @@ Object.entries(DATA.tokenData).forEach(([seqGroupID, seqGroupData]) => {
                 tokData["permanentLine"] || false,  // do we show a permanent line on histogram?
                 tokData["hide"] || false,           // do we suppress hoverdata for this token?
                 idSuffix,                           // suffix for the histogram ID which the hoverline will be added to
+                tokData["pt"],                      // index of this token's point in the block point cloud (BSFs)
             );
         });
     });

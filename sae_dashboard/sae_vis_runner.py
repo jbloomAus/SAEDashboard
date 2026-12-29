@@ -17,7 +17,8 @@ from torch import Tensor
 from tqdm.auto import tqdm
 from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
-from sae_dashboard.block_dashboard.bsf_utils import check_not_bsf
+from sae_dashboard.bsf.blocks import block_latents, is_bsf
+from sae_dashboard.bsf.cloud import attach_block_clouds
 from sae_dashboard.components import (
     ActsHistogramData,
     DecoderWeightsDistribution,
@@ -42,7 +43,11 @@ from sae_dashboard.transformer_lens_wrapper import (
     TransformerLensWrapper,
 )
 from sae_dashboard.unembed import get_logit_unembed
-from sae_dashboard.utils_fns import FeatureStatistics, batched_histogram_counts
+from sae_dashboard.utils_fns import (
+    FeatureStatistics,
+    batched_histogram_counts,
+    get_ignore_tokens_mask,
+)
 
 
 class FeatureDataGeneratorFactory:
@@ -147,7 +152,7 @@ class SaeVisRunner:
             PreTrainedTokenizerBase
         ] = None,  # Required for HuggingFace models
     ) -> SaeVisData:
-        check_not_bsf(encoder)
+        bsf = self.setup_bsf_layout(encoder)
 
         # Apply random seed
         self.set_seeds()
@@ -155,9 +160,12 @@ class SaeVisRunner:
         # add extra method to SAE which is not yet provided by SAE Lens.
         # encoder = self.mock_feature_acts_subset_for_now(encoder)
 
-        # Skip fold_W_dec_norm for architectures that don't support this method
-        if encoder.cfg.architecture() in ["temporal"]:
-            print("SaeVisRunner: Skipping fold_W_dec_norm() for temporal SAE.")
+        # Skip fold_W_dec_norm for architectures that don't support this method. BSFs don't need
+        # it: block norms are read from the codes, and the decoder is used as it is.
+        if bsf or encoder.cfg.architecture() in ["temporal"]:
+            print(
+                f"SaeVisRunner: Skipping fold_W_dec_norm() for {encoder.cfg.architecture()} SAE."
+            )
         else:
             encoder.fold_W_dec_norm()
 
@@ -302,6 +310,9 @@ class SaeVisRunner:
                 n_tokens_total=n_tokens_total,
             )
 
+            if bsf:
+                self.retitle_bsf_histograms(acts_histograms, logits_histograms)
+
             lap("histograms, logits tables")
             for i, feat in enumerate(features):
                 feature_data_dict[feat].feature_tables_data = FeatureTablesData(
@@ -352,8 +363,14 @@ class SaeVisRunner:
                 if progress is not None:
                     progress[1].update(1)
 
-            # ! Return the output, as a dict of FeatureData items
             lap("sequences")
+            if bsf:
+                self.attach_block_clouds(
+                    feature_data_dict, features, feature_data_generator, encoder, tokens
+                )
+                lap("block clouds")
+
+            # ! Return the output, as a dict of FeatureData items
             new_feature_data = SaeVisData(
                 cfg=self.cfg,
                 feature_data_dict=feature_data_dict,
@@ -388,25 +405,67 @@ class SaeVisRunner:
 
         return sae_vis_data
 
+    def setup_bsf_layout(self, encoder: SAE) -> bool:  # type: ignore
+        """
+        Block-sparse featurizers (BSFs) are shown with one feature per block, whose activation is
+        the norm of the block's code, plus a 3D point cloud panel per block. Adds that panel to
+        the feature-centric layout for a BSF, and returns whether ``encoder`` is a BSF.
+        """
+        if is_bsf(encoder):
+            self.cfg.feature_centric_layout = (
+                self.cfg.feature_centric_layout.with_block_cloud()
+            )
+            return True
+        if self.cfg.feature_centric_layout.block_cloud_cfg is not None:
+            raise ValueError("The block cloud panel is only available for BSFs")
+        return False
+
+    @staticmethod
+    def retitle_bsf_histograms(
+        acts_histograms: list[ActsHistogramData],
+        logits_histograms: list[LogitsHistogramData],
+    ) -> None:
+        """Titles saying what a BSF block's activation and logits are."""
+        for hist in acts_histograms:
+            if hist.title is not None:
+                hist.title = hist.title.replace("ACTIVATIONS", "BLOCK NORM ||z||")
+        for hist in logits_histograms:
+            hist.title = "LOGITS OF THE BLOCK'S<br>MEAN CONTRIBUTION DIRECTION"
+
+    def attach_block_clouds(
+        self,
+        feature_data_dict: dict[int, FeatureData],
+        features: list[int],
+        feature_data_generator: FeatureDataGenerator,
+        encoder: SAE,  # type: ignore
+        tokens: Tensor,
+    ) -> None:
+        """Adds the block point clouds of a batch of BSF blocks to their feature data."""
+        layout = self.cfg.feature_centric_layout
+        block_stats = feature_data_generator.block_stats
+        block_encoder = feature_data_generator.block_encoder
+        if layout.block_cloud_cfg is None:
+            return
+        assert block_stats is not None and block_encoder is not None
+        attach_block_clouds(
+            feature_data_dict,
+            blocks=features,
+            stats=block_stats.results(),
+            sae=encoder,
+            encoder=block_encoder,
+            forward=feature_data_generator.primary_acts,
+            tokens=tokens,
+            cfg=layout.block_cloud_cfg,
+            seq_cfg=layout.seq_cfg,
+            show_first_token=self.cfg.show_first_token,
+            minibatch_size=self.cfg.minibatch_size_tokens,
+        )
+
     def get_ignore_tokens_mask(self, tokens: Tensor) -> Tensor:
         """True where a token position counts (not an ignored token ID or position)."""
-        ignore_tokens_mask = torch.ones_like(tokens, dtype=torch.bool)
-        if self.cfg.ignore_tokens:
-            valid_ignore_tokens = [t for t in self.cfg.ignore_tokens if t is not None]
-            if valid_ignore_tokens:
-                ignore_tokens_mask &= ~torch.isin(
-                    tokens,
-                    torch.tensor(
-                        valid_ignore_tokens,
-                        dtype=tokens.dtype,
-                        device=tokens.device,
-                    ),
-                )
-        if self.cfg.ignore_positions:
-            ignore_positions_mask = torch.ones_like(tokens, dtype=torch.bool)
-            ignore_positions_mask[:, self.cfg.ignore_positions] = False
-            ignore_tokens_mask &= ignore_positions_mask
-        return ignore_tokens_mask
+        return get_ignore_tokens_mask(
+            tokens, self.cfg.ignore_tokens, self.cfg.ignore_positions
+        )
 
     @staticmethod
     def _feature_chunk_size(n_per_feature: int) -> int:
@@ -497,6 +556,8 @@ class SaeVisRunner:
         self, features: Iterable[int] | None, encoder_wrapper: SAE  # type: ignore
     ) -> list[int]:
         if features is None:
+            if is_bsf(encoder_wrapper):
+                return list(range(block_latents(encoder_wrapper).shape[0]))  # type: ignore[arg-type]
             return list(range(encoder_wrapper.cfg.d_sae))
         else:
             return list(features)
