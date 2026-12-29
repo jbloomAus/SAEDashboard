@@ -105,7 +105,8 @@
         const rows = fromBase64(d.rows, "u4");
         const positions = fromBase64(d.positions, "u4");
         const ctx = fromBase64(d.ctx, "i4");
-        const strs = d.strs;
+        // Token strings, with line breaks and tabs made visible so contexts stay on one line
+        const strs = d.strs.map(t => t.replace(/\r?\n/g, "\u21b5").replace(/\t/g, "\u2192"));
         const tokStr = j => (j >= 0 ? strs[j] : "");
         const column = k => {
             const out = new Float32Array(n);
