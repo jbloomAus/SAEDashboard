@@ -233,8 +233,7 @@ class FeatureDataGenerator:
                 feature_acts=feature_acts,
                 corrcoef_neurons=corrcoef_neurons,
                 corrcoef_encoder=corrcoef_encoder,
-                # For BSFs the ignored positions count nowhere, correlations included
-                valid=valid if self.is_bsf else None,
+                valid=valid,  # ignored positions count nowhere, correlations included
             )
 
             if block_stats is not None and codes is not None:

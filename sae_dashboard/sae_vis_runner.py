@@ -3,6 +3,7 @@ import random
 import re
 import time
 from collections import defaultdict
+from dataclasses import replace
 from typing import Any, Iterable, List, Optional, Union, cast
 
 import einops
@@ -13,6 +14,7 @@ from rich import print as rprint
 from rich.table import Table
 from sae_lens import SAE, HookedSAETransformer
 from sae_lens.config import DTYPE_MAP as DTYPES
+from sae_lens.util import get_special_token_ids
 from torch import Tensor
 from tqdm.auto import tqdm
 from transformers import PreTrainedModel, PreTrainedTokenizerBase
@@ -152,7 +154,7 @@ class SaeVisRunner:
             PreTrainedTokenizerBase
         ] = None,  # Required for HuggingFace models
     ) -> SaeVisData:
-        bsf = self.setup_bsf(encoder, model, tokenizer)
+        bsf = self.setup(encoder, model, tokenizer)
 
         # Apply random seed
         self.set_seeds()
@@ -265,10 +267,11 @@ class SaeVisRunner:
             ignore_tokens_mask = self.get_ignore_tokens_mask(tokens).to(
                 all_feat_acts.device
             )
+            # Ignored positions count nowhere, so they are zero in the statistics
             stats_acts = (
-                all_feat_acts * ignore_tokens_mask.unsqueeze(-1)
-                if bsf  # for BSFs the ignored positions count nowhere
-                else all_feat_acts
+                all_feat_acts
+                if bool(ignore_tokens_mask.all())
+                else all_feat_acts * ignore_tokens_mask.unsqueeze(-1)
             )
             feature_stats = FeatureStatistics.create(
                 data=einops.rearrange(stats_acts, "b s feats -> feats (b s)"),
@@ -411,34 +414,65 @@ class SaeVisRunner:
 
         return sae_vis_data
 
-    def setup_bsf(
+    def setup(
         self,
         encoder: SAE,  # type: ignore
         model: Any,
         tokenizer: Optional[PreTrainedTokenizerBase] = None,
     ) -> bool:
         """
-        Block-sparse featurizers (BSFs) are shown with one feature per block, whose activation is
-        the norm of the block's code, plus a 3D point cloud panel per block. For a BSF, this adds
-        that panel to the feature-centric layout and ignores the BOS token (BSFs aren't trained on
-        it). Returns whether ``encoder`` is a BSF.
+        Resolves the config for this encoder, on a copy so the caller's config is unchanged:
+
+        - the ignored tokens are the caller's `ignore_tokens` plus the special tokens named by the
+          SAE's `exclude_special_tokens` metadata (see `ignore_token_ids`);
+        - block-sparse featurizers (BSFs) are shown with one feature per block, whose activation
+          is the norm of the block's code, plus a 3D point cloud panel per block, which is added
+          to the feature-centric layout.
+
+        Returns whether ``encoder`` is a BSF.
         """
-        if is_bsf(encoder):
-            self.cfg.feature_centric_layout = (
-                self.cfg.feature_centric_layout.with_block_cloud()
-            )
+        bsf = is_bsf(encoder)
+        layout = self.cfg.feature_centric_layout
+        if bsf:
+            layout = layout.with_block_cloud()
+        elif layout.block_cloud_cfg is not None:
+            raise ValueError("The block cloud panel is only available for BSFs")
+        self.cfg = replace(
+            self.cfg,
+            feature_centric_layout=layout,
+            ignore_tokens=self.ignore_token_ids(encoder, model, tokenizer),
+        )
+        return bsf
+
+    def ignore_token_ids(
+        self,
+        encoder: SAE,  # type: ignore
+        model: Any,
+        tokenizer: Optional[PreTrainedTokenizerBase] = None,
+    ) -> set[int]:
+        """
+        The token ids to ignore: `cfg.ignore_tokens`, plus those named by the SAE's
+        `exclude_special_tokens` metadata (as in SAELens training). True means the tokenizer's
+        structural special tokens (BOS, EOS, PAD, ...), a list means those ids, and False or
+        None adds nothing.
+        """
+        ids = {int(t) for t in self.cfg.ignore_tokens if t is not None}
+        metadata = getattr(encoder.cfg, "metadata", None)
+        exclude = getattr(metadata, "exclude_special_tokens", None)
+        if exclude is True:
             tok = (
                 tokenizer
                 if tokenizer is not None
                 else getattr(model, "tokenizer", None)
             )
-            bos = getattr(tok, "bos_token_id", None)
-            if bos is not None:
-                self.cfg.ignore_tokens = set(self.cfg.ignore_tokens) | {int(bos)}
-            return True
-        if self.cfg.feature_centric_layout.block_cloud_cfg is not None:
-            raise ValueError("The block cloud panel is only available for BSFs")
-        return False
+            if tok is None:
+                raise ValueError(
+                    "The SAE's metadata sets exclude_special_tokens, which needs the tokenizer"
+                )
+            ids |= {int(t) for t in get_special_token_ids(tok)}
+        elif isinstance(exclude, (list, tuple)):
+            ids |= {int(t) for t in exclude}
+        return ids
 
     @staticmethod
     def retitle_bsf_histograms(

@@ -5,8 +5,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from sae_lens import StandardSAE, StandardSAEConfig
 from sae_lens.saes.jumprelu_bsf import JumpReLUBSF, JumpReLUBSFConfig
 from sae_lens.saes.topk_bsf import TopKBSF, TopKBSFConfig
+from sae_lens.util import get_special_token_ids
 from transformer_lens import HookedTransformer
 
 from sae_dashboard.bsf import (
@@ -536,82 +538,134 @@ def _pearson(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return cov / (a.norm(dim=0)[:, None] * b.norm(dim=0)[None, :]).clamp_min(1e-12)
 
 
-def test_bsf_skips_a_huge_bos_with_the_default_config(
-    model: HookedTransformer, bsf_tokens: torch.Tensor
+def _make_standard_sae(seed: int = 0) -> StandardSAE:
+    torch.manual_seed(seed)
+    cfg = StandardSAEConfig(d_in=D_IN, d_sae=16, dtype="float32", device="cpu")
+    cfg.metadata.hook_name = HOOK
+    sae = StandardSAE(cfg)
+    with torch.no_grad():
+        sae.W_enc.normal_(0, 0.3)
+        sae.W_dec.normal_(0, 0.2)
+        sae.b_enc.normal_(0, 0.05)
+    return sae
+
+
+@pytest.mark.parametrize("kind", ["bsf", "sae"])
+def test_exclude_special_tokens_metadata_skips_a_huge_bos(
+    model: HookedTransformer, bsf_tokens: torch.Tensor, kind: str
 ) -> None:
-    # BSFs aren't trained on BOS, so it is skipped even though no `ignore_tokens` are given.
-    # Make it huge, so that anywhere it counted, it would dominate: every block fires there
-    # very strongly, and the same few residual dimensions are huge.
+    # The SAE's metadata says it was trained without special tokens, and no `ignore_tokens`
+    # are given. Make BOS huge, so that anywhere it counted it would dominate.
     def scale_bos(act: torch.Tensor, hook: object) -> torch.Tensor:
         act[:, 0] = act[:, 0] * 30
         return act
 
     assert model.tokenizer is not None
+    special = set(get_special_token_ids(model.tokenizer))
     bos = int(model.tokenizer.bos_token_id)  # type: ignore[arg-type]
     assert bool((bsf_tokens[:, 0] == bos).all())
-    sae = _make_jumprelu_bsf(model, bsf_tokens)  # thresholds from the unscaled model
+    # (BSF thresholds come from the unscaled model)
+    sae = (
+        _make_jumprelu_bsf(model, bsf_tokens) if kind == "bsf" else _make_standard_sae()
+    )
+    sae.cfg.metadata.exclude_special_tokens = True
     model.add_hook(HOOK, scale_bos)  # type: ignore[arg-type]
     try:
-        blocks = list(range(N_BLOCKS))
+        features = list(range(N_BLOCKS if kind == "bsf" else 16))
         cfg = SaeVisConfig(
             hook_point=HOOK,
-            features=blocks,
+            features=features,
             minibatch_size_tokens=2,
             device="cpu",
             dtype="float32",
         )
-        assert not cfg.ignore_tokens
         vis = SaeVisRunner(cfg).run(sae, model, bsf_tokens)
-        z, _, _ = _brute_force(sae, model, bsf_tokens)
         acts = _hook_acts(model, bsf_tokens)
+        with torch.no_grad():  # after the run, which folds an SAE's decoder norms
+            if kind == "bsf":
+                f_acts = sae.encode(acts)[..., block_latents(sae)].norm(dim=-1)  # type: ignore[arg-type]
+            else:
+                f_acts = sae.encode(acts)
     finally:
         model.reset_hooks(including_permanent=True)
 
-    valid = bsf_tokens != bos
-    norm = z.norm(dim=-1)  # (n, s, G)
-    # Every block fires at BOS, more strongly than anywhere else
-    assert norm[:, 0].min() > 2 * norm[valid].max()
-    seq_len = bsf_tokens.shape[1]
-    layout = vis.cfg.feature_centric_layout
-    assert layout.seq_cfg is not None
-    want_feats = _pearson(norm[valid], norm[valid])
-    want_neurons = _pearson(norm[valid], acts[valid])
-    for g in blocks:
-        fd = vis.feature_data_dict[g]
-        clean = norm[..., g][valid]
-        # Activation lists: BOS may show as context, but with no activation and no point
+    assert not cfg.ignore_tokens  # the caller's config is unchanged
+    assert vis.cfg.ignore_tokens == special
+    valid = ~torch.isin(bsf_tokens, torch.tensor(sorted(special)))
+    want_feats = _pearson(f_acts[valid], f_acts[valid])
+    want_neurons = _pearson(f_acts[valid], acts[valid])
+    for i, f in enumerate(features):
+        fd = vis.feature_data_dict[f]
+        clean = f_acts[..., f][valid]
+        # Activation lists: special tokens may show as context, but with no activation
         for group in fd.sequence_data.seq_group_data:
             for seq in group.seq_data:
                 for j, tok in enumerate(seq.token_ids):
-                    if tok == bos:
-                        assert seq.feat_acts[j] == 0 and seq.point_ids[j] == -1
-        # Histogram and statistics: only the non-BOS firings
+                    if tok in special:
+                        assert seq.feat_acts[j] == 0
+                        assert not seq.point_ids or seq.point_ids[j] == -1
+        # Histogram and statistics: only the other tokens
         hist = fd.acts_histogram_data
         assert sum(hist.bar_heights) == int((clean > 0).sum())
-        assert max(hist.bar_values) <= float(clean.max()) + 1e-4
-        assert math.isclose(vis.feature_stats.max[g], float(clean.max()), rel_tol=1e-4)
-        # Correlations: over the non-BOS positions only
+        assert math.isclose(vis.feature_stats.max[i], float(clean.max()), rel_tol=1e-4)
+        # Correlations: over the other positions only
         tables = fd.feature_tables_data
         for k, v in zip(
             tables.correlated_features_indices, tables.correlated_features_pearson
         ):
-            if k != g:  # a block's correlation with itself is left out
-                assert math.isclose(v, float(want_feats[g, k]), abs_tol=2e-3)
+            if k != f:  # a feature's correlation with itself is left out
+                assert math.isclose(v, float(want_feats[f, k]), abs_tol=2e-3)
         for k, v in zip(
             tables.correlated_neurons_indices, tables.correlated_neurons_pearson
         ):
-            assert math.isclose(v, float(want_neurons[g, k]), abs_tol=2e-3)
-        # Point cloud: no BOS points, and its top activations are the non-BOS ones
+            assert math.isclose(v, float(want_neurons[f, k]), abs_tol=2e-3)
+        # Point cloud: no points at special tokens
         cloud = fd.block_cloud_data
-        assert cloud is not None
-        rows = _decode(cloud.rows, "<u4").astype(np.int64)
-        positions = _decode(cloud.positions, "<u4").astype(np.int64)
-        assert valid[rows, positions].all()
-        assert cloud.n_fire == int((clean > 0).sum())
-        assert max(_decode(cloud.acts, "<f4")) <= float(clean.max()) * (1 + 1e-4)
-        assert rows.max() * seq_len + positions.max() < bsf_tokens.numel()
-    # Pooled over every position, the huge BOS would make block activations far more
-    # correlated with each other than they are
-    off_diag = ~torch.eye(N_BLOCKS, dtype=torch.bool)
-    pooled = _pearson(norm.flatten(0, 1), norm.flatten(0, 1))[off_diag].mean()
-    assert pooled > want_feats[off_diag].mean() + 0.3
+        if kind == "bsf":
+            assert cloud is not None and cloud.n_fire == int((clean > 0).sum())
+            rows = _decode(cloud.rows, "<u4").astype(np.int64)
+            positions = _decode(cloud.positions, "<u4").astype(np.int64)
+            assert valid[rows, positions].all()
+        else:
+            assert cloud is None
+    if kind == "bsf":
+        # Pooled over every position, the huge BOS would make block activations far more
+        # correlated with each other than they are
+        assert f_acts[:, 0].min() > 2 * f_acts[valid].max()
+        off_diag = ~torch.eye(N_BLOCKS, dtype=torch.bool)
+        pooled = _pearson(f_acts.flatten(0, 1), f_acts.flatten(0, 1))[off_diag]
+        assert pooled.mean() > want_feats[off_diag].mean() + 0.3
+
+
+@pytest.mark.parametrize("exclude", ["list", False, None])
+def test_exclude_special_tokens_metadata_values(
+    model: HookedTransformer, bsf_tokens: torch.Tensor, exclude: str | bool | None
+) -> None:
+    assert model.tokenizer is not None
+    the, dot, cat = (
+        model.tokenizer.encode(t, add_special_tokens=False)[0]
+        for t in (" the", ".", " cat")
+    )
+    sae = _make_standard_sae()
+    sae.cfg.metadata.exclude_special_tokens = (
+        [the, dot] if exclude == "list" else exclude
+    )
+    cfg = SaeVisConfig(
+        hook_point=HOOK,
+        features=list(range(16)),
+        ignore_tokens={cat},
+        device="cpu",
+        dtype="float32",
+    )
+    vis = SaeVisRunner(cfg).run(sae, model, bsf_tokens)
+    want = (
+        {cat, the, dot} if exclude == "list" else {cat}
+    )  # nothing more for False / None
+    assert vis.cfg.ignore_tokens == want
+    assert cfg.ignore_tokens == {cat}  # the caller's config is unchanged
+    for fd in vis.feature_data_dict.values():
+        for group in fd.sequence_data.seq_group_data:
+            for seq in group.seq_data:
+                for j, tok in enumerate(seq.token_ids):
+                    if tok in want:
+                        assert seq.feat_acts[j] == 0

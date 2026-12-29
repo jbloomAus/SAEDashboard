@@ -187,7 +187,7 @@ See `scripts/generate_transcoder_dashboards_test.py` for a full example.
 
 ## Block-Sparse Featurizers (BSFs)
 
-A BSF (SAELens 6.61+) is an SAE whose latents are grouped into blocks. `SaeVisRunner` shows a BSF like any other SAE, with one feature per block: a block's activation on a token is its firing magnitude, the L2 norm of the block's code `||z_g||`, and every standard panel (feature selector, tables, activation histogram, logits, top activations and quantile sequences) uses it. Panels that need a single direction (neuron alignment, logits) use the block's mean decoder contribution over its firings. BSFs always skip the BOS token (they aren't trained on it): BOS positions, like any `ignore_tokens` or `ignore_positions`, count nowhere, including the correlation tables and the point cloud.
+A BSF (SAELens 6.61+) is an SAE whose latents are grouped into blocks. `SaeVisRunner` shows a BSF like any other SAE, with one feature per block: a block's activation on a token is its firing magnitude, the L2 norm of the block's code `||z_g||`, and every standard panel (feature selector, tables, activation histogram, logits, top activations and quantile sequences) uses it. Panels that need a single direction (neuron alignment, logits) use the block's mean decoder contribution over its firings.
 
 For BSFs the layout gets one more panel, the block point cloud: a 3D plot of the block's decoder contributions on a uniform sample of the tokens it fires on, its exact top activations and every token where it fires in the sequences shown. It opens on the top three principal components, any of which can be chosen for each axis (with their share of variance), and can switch to 2D, colour points by position (each displayed PC drives red, green or blue) or by activation, and ring the sequences' bold tokens. Hovering a token in the sequences highlights its point, and hovering or clicking a point shows its token in context and highlights it in the sequences. The cloud's arrays are stored as base64 typed arrays (float16 coordinates by default), not JSON lists of floats.
 
@@ -200,7 +200,6 @@ from sae_dashboard.sae_vis_runner import SaeVisRunner
 cfg = SaeVisConfig(
     hook_point=bsf.cfg.metadata.hook_name,
     features=[404, 17, 9000],  # block ids (default: all blocks)
-    ignore_tokens=set(tokenizer.all_special_ids),
 )
 # Optional: the block cloud is added to the layout automatically for BSFs, with these defaults
 cfg.feature_centric_layout = cfg.feature_centric_layout.with_block_cloud(
@@ -222,6 +221,7 @@ SAEDashboard offers a wide range of configuration options for both SaeVisRunner 
 - `minibatch_size_tokens`: Number of tokens to process in each forward pass
 - `device`: Computation device (e.g., "cuda", "cpu")
 - `dtype`: Data type for computations
+- `ignore_tokens`: Token ids to leave out everywhere (activation lists, histograms, correlation tables and statistics). The dashboard also skips the tokens named by the SAE's `exclude_special_tokens` metadata, as SAELens training does.
 - `sparsity_threshold`: Threshold for feature sparsity (Neuronpedia runner)
 - `n_prompts_total`: Total number of prompts to analyze
 - `use_wandb`: Enable logging with Weights & Biases
