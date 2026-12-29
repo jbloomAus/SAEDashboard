@@ -366,11 +366,11 @@ def _check_vis_data(
         fd = vis.feature_data_dict[g]
         n_fire = int((norm[..., g] > 0).sum())
 
-        # The feature activation is the norm of the block's code (the statistics include
-        # ignored tokens, as for SAEs)
+        # The feature activation is the norm of the block's code (for BSFs, the statistics
+        # leave out ignored tokens)
         assert math.isclose(
             vis.feature_stats.max[blocks.index(g)],
-            float(z[..., g, :].norm(dim=-1).max()),
+            float(norm[..., g].max()),
             rel_tol=1e-4,
         )
         n_linked = 0
@@ -526,3 +526,67 @@ def test_unsupported_bsf_pipelines_raise(
     cfg = SaeVisConfig(hook_point=HOOK, features=[0], device="cpu", use_dfa=True)
     with pytest.raises(NotImplementedError, match="DFA"):
         SaeVisRunner(cfg).run(sae, model, bsf_tokens)
+
+
+def _pearson(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Pearson correlations between the columns of a (N, X) and b (N, Y), as (X, Y)."""
+    a = a.double() - a.double().mean(0)
+    b = b.double() - b.double().mean(0)
+    cov = a.T @ b
+    return cov / (a.norm(dim=0)[:, None] * b.norm(dim=0)[None, :]).clamp_min(1e-12)
+
+
+@pytest.mark.parametrize("exclude", [None, False])
+def test_bsf_correlations_leave_out_a_huge_bos(
+    model: HookedTransformer, bsf_tokens: torch.Tensor, exclude: bool | None
+) -> None:
+    # A huge-norm BOS: every block fires there very strongly, and the same few residual
+    # dimensions are huge, so pooled over all positions it dominates the correlations
+    def scale_bos(act: torch.Tensor, hook: object) -> torch.Tensor:
+        act[:, 0] = act[:, 0] * 30
+        return act
+
+    sae = _make_jumprelu_bsf(model, bsf_tokens)  # thresholds from the unscaled model
+    model.add_hook(HOOK, scale_bos)  # type: ignore[arg-type]
+    try:
+        blocks = list(range(N_BLOCKS))
+        cfg = SaeVisConfig(
+            hook_point=HOOK,
+            features=blocks,
+            minibatch_size_tokens=2,
+            ignore_tokens=set(_special_ids(model)),
+            exclude_ignored_tokens_from_stats=exclude,
+            device="cpu",
+            dtype="float32",
+        )
+        vis = SaeVisRunner(cfg).run(sae, model, bsf_tokens)
+        z, _, valid = _brute_force(sae, model, bsf_tokens)
+        acts = _hook_acts(model, bsf_tokens)
+    finally:
+        model.reset_hooks(including_permanent=True)
+
+    norm = z.norm(dim=-1)  # (n, s, G)
+    assert valid[:, 0].sum() == 0  # every prompt starts with a BOS
+    if exclude is None:  # on for BSFs: only valid positions count
+        feats, neurons = norm[valid], acts[valid]
+    else:  # the old behaviour: every position counts
+        feats, neurons = norm.flatten(0, 1), acts.flatten(0, 1)
+    want_feats = _pearson(feats, feats)
+    want_neurons = _pearson(feats, neurons)
+    for g in blocks:
+        tables = vis.feature_data_dict[g].feature_tables_data
+        for k, v in zip(
+            tables.correlated_features_indices, tables.correlated_features_pearson
+        ):
+            if k != g:  # a block's correlation with itself is left out
+                assert math.isclose(v, float(want_feats[g, k]), abs_tol=2e-3)
+        for k, v in zip(
+            tables.correlated_neurons_indices, tables.correlated_neurons_pearson
+        ):
+            assert math.isclose(v, float(want_neurons[g, k]), abs_tol=2e-3)
+    # The BOS really would dominate: pooled over every position, block activations are
+    # far more correlated with each other than over the valid positions
+    off_diag = ~torch.eye(N_BLOCKS, dtype=torch.bool)
+    pooled = _pearson(norm.flatten(0, 1), norm.flatten(0, 1))[off_diag].mean()
+    clean = _pearson(norm[valid], norm[valid])[off_diag].mean()
+    assert pooled > clean + 0.3

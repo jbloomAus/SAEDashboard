@@ -261,10 +261,20 @@ class SaeVisRunner:
 
             # ! Get stats (including quantiles, which will be useful for the prompt-centric visualisation)
             lap("logits")
+            # Mask for tokens to ignore (by ID and by position). It only depends on the tokens, so build it once.
+            ignore_tokens_mask = self.get_ignore_tokens_mask(tokens).to(
+                all_feat_acts.device
+            )
+            stats_acts = (
+                all_feat_acts * ignore_tokens_mask.unsqueeze(-1)
+                if self.cfg.excludes_ignored_tokens_from_stats(bsf)
+                else all_feat_acts
+            )
             feature_stats = FeatureStatistics.create(
-                data=einops.rearrange(all_feat_acts, "b s feats -> feats (b s)"),
+                data=einops.rearrange(stats_acts, "b s feats -> feats (b s)"),
                 batch_size=self.cfg.quantile_feature_batch_size,
             )
+            del stats_acts
 
             # ! Data setup code (defining the main objects we'll eventually return)
             feature_data_dict: dict[int, FeatureData] = {
@@ -288,11 +298,7 @@ class SaeVisRunner:
                 for feature_idx, feature_data in batch_dfa_results.items():
                     all_consolidated_dfa_results[feature_idx].update(feature_data)
 
-            # Mask for tokens to ignore (by ID and by position). It only depends on the tokens, so build it once.
             lap("feature tables")
-            ignore_tokens_mask = self.get_ignore_tokens_mask(tokens).to(
-                all_feat_acts.device
-            )
             n_tokens_total = ignore_tokens_mask.numel()
 
             # Logits histograms, logits tables and activation histograms for the whole feature batch at once.

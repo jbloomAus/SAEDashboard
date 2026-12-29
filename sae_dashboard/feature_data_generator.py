@@ -75,6 +75,7 @@ class FeatureDataGenerator:
         # activation is the norm of its code. `get_feature_data` leaves the block point cloud
         # statistics of the last feature batch here.
         self.is_bsf = is_bsf(encoder)
+        self.exclude_ignored = cfg.excludes_ignored_tokens_from_stats(self.is_bsf)
         self.block_encoder: BlockEncoder | None = None
         self.block_stats: BlockStats | None = None
         if self.is_bsf and cfg.use_dfa:
@@ -221,19 +222,23 @@ class FeatureDataGenerator:
                         high_norm_mask.unsqueeze(-1).to(primary_acts.device), 0
                     )
 
+            # Token positions that count (not ignored tokens or positions, not high-norm)
+            valid = get_ignore_tokens_mask(
+                minibatch, self.cfg.ignore_tokens, self.cfg.ignore_positions
+            ).to(feature_acts.device)
+            if high_norm_mask is not None:
+                valid &= ~high_norm_mask.to(feature_acts.device)
+
             self.update_rolling_coefficients(
                 model_acts=primary_acts,
                 feature_acts=feature_acts,
                 corrcoef_neurons=corrcoef_neurons,
                 corrcoef_encoder=corrcoef_encoder,
+                valid=valid if self.exclude_ignored else None,
             )
 
             if block_stats is not None and codes is not None:
-                valid = get_ignore_tokens_mask(
-                    minibatch, self.cfg.ignore_tokens, self.cfg.ignore_positions
-                ).to(codes.device)
-                if high_norm_mask is not None:
-                    valid &= ~high_norm_mask.to(codes.device)
+                valid = valid.to(codes.device)
                 b, s = minibatch.shape
                 rows = torch.arange(b, device=codes.device) + prompt_offset
                 gidx = rows[:, None] * s + torch.arange(s, device=codes.device)
@@ -407,6 +412,7 @@ class FeatureDataGenerator:
         feature_acts: Float[Tensor, "batch seq feats"],
         corrcoef_neurons: RollingCorrCoef | None,
         corrcoef_encoder: RollingCorrCoef | None,
+        valid: Tensor | None = None,
     ) -> None:
         """
 
@@ -419,20 +425,26 @@ class FeatureDataGenerator:
                 The object storing the minimal data necessary to compute corrcoef between feature activations & neurons.
             corrcoef_encoder: Optional[RollingCorrCoef]
                 The object storing the minimal data necessary to compute corrcoef between pairwise feature activations.
+            valid: Optional[Bool[Tensor, "batch seq"]]
+                If given, only these token positions enter the statistics.
         """
+        if valid is not None:
+            # Keep only the valid positions: (n_valid, feats) and (n_valid, d_in)
+            feats_t = feature_acts[valid.to(feature_acts.device)].T
+            model_t = model_acts[valid.to(model_acts.device)].T
+        else:
+            feats_t = einops.rearrange(
+                feature_acts, "batch seq feats -> feats (batch seq)"
+            )
+            model_t = einops.rearrange(model_acts, "batch seq d_in -> d_in (batch seq)")
+
         # Update the CorrCoef object between feature activation & neurons
         if corrcoef_neurons is not None:
-            corrcoef_neurons.update(
-                einops.rearrange(feature_acts, "batch seq feats -> feats (batch seq)"),
-                einops.rearrange(model_acts, "batch seq d_in -> d_in (batch seq)"),
-            )
+            corrcoef_neurons.update(feats_t, model_t)
 
         # Update the CorrCoef object between pairwise feature activations
         if corrcoef_encoder is not None:
-            corrcoef_encoder.update(
-                einops.rearrange(feature_acts, "batch seq feats -> feats (batch seq)"),
-                einops.rearrange(feature_acts, "batch seq feats -> feats (batch seq)"),
-            )
+            corrcoef_encoder.update(feats_t, feats_t)
 
 
 def save_tensor_dict_torch(tensor_dict: Dict[str, torch.Tensor], filename: Path):

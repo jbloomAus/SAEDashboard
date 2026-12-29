@@ -47,6 +47,11 @@ class SaeVisConfig:
     # forward-pass minibatch). Useful for models like Qwen which exhibit random
     # high-norm activation sinks deep in the sequence. None disables filtering.
     ignore_high_activation_norm_multiple: float | None = None
+    # Whether the token positions excluded above (`ignore_tokens`, `ignore_positions` and
+    # high-norm positions) are also left out of the correlated-neurons and correlated-features
+    # tables and the feature statistics, instead of entering them with their raw values (high-norm
+    # positions with zeros). None means on for BSFs and off for SAEs, which keeps the old behaviour.
+    exclude_ignored_tokens_from_stats: bool | None = None
     # Sequence views drop position 0 as a BOS. Set this for a model without a BOS, so
     # that position 0, which is text, is shown.
     show_first_token: bool = False
@@ -54,6 +59,13 @@ class SaeVisConfig:
     # On the GPU these are much faster, but float32 sums in a different order can move the last digit of a
     # rounded correlation, so the output is not byte-identical to a CPU run.
     corrcoef_device: str | None = None
+
+    def excludes_ignored_tokens_from_stats(self, is_bsf: bool) -> bool:
+        """Resolves `exclude_ignored_tokens_from_stats` (None: on for BSFs, off for SAEs)."""
+        if self.exclude_ignored_tokens_from_stats is None:
+            return is_bsf
+        return self.exclude_ignored_tokens_from_stats
+
     # GiB of GPU memory for keeping the model activations (normally cached on disk) on the GPU between feature
     # batches. Needs cache_dir. Minibatches that fit are kept on the GPU instead of being written to disk; the
     # rest use the disk cache. 0 disables it.
