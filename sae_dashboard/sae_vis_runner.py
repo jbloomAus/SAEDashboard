@@ -322,6 +322,11 @@ class SaeVisRunner:
             if bsf:
                 for hist in logits_histograms:
                     hist.title = "LOGITS OF THE BLOCK'S<br>MEAN CONTRIBUTION DIRECTION"
+                # A block's mean-direction logits often span under 0.3, where the "5 ticks" step collapses
+                # and the tick list repeats a few values ~1e5 times: that bloats the file and makes every
+                # histogram redraw (one per token hover) take seconds. The deduplicated list draws the same ticks.
+                for hist in [*logits_histograms, *acts_histograms]:
+                    hist.tick_vals = list(dict.fromkeys(hist.tick_vals))
 
             lap("histograms, logits tables")
             for i, feat in enumerate(features):

@@ -448,6 +448,9 @@ def test_bsf_dashboard_end_to_end_jumprelu(
     # The single-direction panels use each block's mean contribution
     hist = vis.feature_data_dict[3].logits_histogram_data
     assert hist.title is not None and "MEAN CONTRIBUTION" in hist.title
+    for fd in vis.feature_data_dict.values():
+        for h in (fd.logits_histogram_data, fd.acts_histogram_data):
+            assert len(set(h.tick_vals)) == len(h.tick_vals)
 
     out = tmp_path / "bsf.html"
     save_feature_centric_vis(vis, out)
