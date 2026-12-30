@@ -317,9 +317,10 @@
 
         function prepare() {
             const cols = state.axes.map(column);
-            // Fit the 1st-99th percentile box of the selected PCs, centred on the box: clouds are often
-            // skewed (a long tail towards the top activations), which a mean and a radius fit badly
-            const lows = cols.map(c => percentile(c, 0.01)), highs = cols.map(c => percentile(c, 0.99));
+            // Fit the 0.25-99.75th percentile box of the selected PCs, centred on the box: clouds are often
+            // skewed, with long arms towards the top activations, which a mean and a radius fit badly and
+            // tighter percentiles cut off
+            const lows = cols.map(c => percentile(c, 0.0025)), highs = cols.map(c => percentile(c, 0.9975));
             const mid = lows.map((l, k) => (l + highs[k]) / 2);
             const spans = highs.map((h, k) => Math.max(h - lows[k], 1e-9));
             X = cols[0].map(v => v - mid[0]);
@@ -328,9 +329,9 @@
             if (cols.length === 3) {
                 // Any rotation can turn the two widest spans onto one screen axis
                 const [a, b] = [...spans].sort((u, v) => v - u);
-                scale = 0.85 * Math.min(W, H) / Math.hypot(a, b);
+                scale = 0.8 * Math.min(W, H) / Math.hypot(a, b);
             } else {
-                scale = 0.88 * Math.min(W / spans[0], H / (spans[1] || spans[0]));
+                scale = 0.86 * Math.min(W / spans[0], H / (spans[1] || spans[0]));
             }
             const th = theme();
             if (state.color === "act") {
