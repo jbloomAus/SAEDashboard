@@ -5,8 +5,8 @@
     const TH = {
         axes: ["#dc2626", "#16a34a", "#2563eb"],
         idle: "#9ca3af",
-        pcaLo: 0.1, pcaSpan: 0.75,   // darker PCA-RGB, so points read on white
-        outline: "rgba(0,0,0,0.35)",
+        pointAlpha: 0.7,             // translucent dots, so dense regions build up
+        pcaL: 0.62, pcaLAmp: 0.08, pcaC: 0.26,  // OKLCH of the PCA colours: lightness (lighter toward yellow) and peak chroma
         ring: "#111827", ringInner: "#ffffff",
         bg: "#ffffff",
         ramp: [[0.9, 0.07, 72], [0.62, 0.18, 52]],  // OKLCH, pale to deep orange (the sequences' highlight hue)
@@ -57,6 +57,41 @@
             c = Math.min(1, Math.max(0, c));
             return Math.round(255 * (c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055));
         });
+    }
+    function srgbToOklab(hex) {
+        const lin = [1, 3, 5].map(k => {
+            const c = parseInt(hex.slice(k, k + 2), 16) / 255;
+            return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+        });
+        const l = Math.cbrt(0.4122214708 * lin[0] + 0.5363325363 * lin[1] + 0.0514459929 * lin[2]);
+        const m = Math.cbrt(0.2119034982 * lin[0] + 0.6806995451 * lin[1] + 0.1073969566 * lin[2]);
+        const s = Math.cbrt(0.0883024619 * lin[0] + 0.2817188376 * lin[1] + 0.6299787005 * lin[2]);
+        return [
+            0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+        ];
+    }
+    // OKLCH -> sRGB, lowering chroma until the colour is inside the sRGB gamut
+    function oklchToRgb(L, C, h) {
+        const inGamut = c => {
+            const a = c * Math.cos(h), b = c * Math.sin(h);
+            const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3;
+            const m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3;
+            const s = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3;
+            return [4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+                -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+                -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s].every(v => v >= -1e-4 && v <= 1 + 1e-4);
+        };
+        let lo = 0, hi = C;
+        if (!inGamut(hi)) {
+            for (let it = 0; it < 12; it++) {
+                const mid = (lo + hi) / 2;
+                if (inGamut(mid)) lo = mid; else hi = mid;
+            }
+            hi = lo;
+        }
+        return oklabToRgb(L, hi * Math.cos(h), hi * Math.sin(h));
     }
     function rampLut([lo, hi], steps = 256) {
         const lab = ([L, C, h]) => [L, C * Math.cos(h * Math.PI / 180), C * Math.sin(h * Math.PI / 180)];
@@ -251,7 +286,7 @@
             rotateChip.disabled = !is3d();
             colorChip.textContent = state.color === "pca" ? "color: pca" : "color: activation";
             colorChip.title = state.color === "pca"
-                ? "PCA-RGB: color = position on the three shown PCs"
+                ? "color = position: toward each shown PC's axis color on its positive side, the opposite hue on its negative side"
                 : "color = activation strength (light to dark)";
             legend.style.display = state.color === "act" ? "" : "none";
         }
@@ -271,8 +306,7 @@
 
         // Display coordinates of the selected PCs (centred), colours and sizes
         let X, Y, Z, colors, scale = 1, extent = 1;
-        const actOrder = new Uint32Array(n).map((_, i) => i).sort((a, b) => acts[a] - acts[b]);
-        const radii = Array.from(flags, f => (f & FLAG_TOP ? 2.8 : 2.0));
+        const radii = Array.from(flags, f => (f & FLAG_TOP ? 2.3 : 1.7));
         const sx = new Float32Array(n), sy = new Float32Array(n), depth = new Float32Array(n);
         let order = new Uint32Array(n).map((_, i) => i);
 
@@ -294,13 +328,22 @@
                 colors = Array.from(acts, v => lut[Math.round(255 * Math.min(1, Math.max(0, v / (maxAct || 1))))]);
                 legendBar.style.background = `linear-gradient(to right, ${lut.filter((_, i) => i % 32 === 0 || i === 255).join(", ")})`;
             } else {
-                // Position: each displayed PC drives one of red, green, blue, over a common span
-                const lows = cols.map(c => percentile(c, 0.01));
-                const span = Math.max(1e-12, ...cols.map((c, k) => percentile(c, 0.99) - lows[k]));
-                const ch = (k, i) => k < cols.length
-                    ? Math.round(255 * (th.pcaLo + th.pcaSpan * Math.min(1, Math.max(0, (cols[k][i] - lows[k]) / span))))
-                    : Math.round(255 * (th.pcaLo + th.pcaSpan * 0.5));
-                colors = Array.from({length: n}, (_, i) => `rgb(${ch(0, i)},${ch(1, i)},${ch(2, i)})`);
+                // PCA colour: the axis colours mixed by where the point sits. Along a shown PC's positive
+                // side the hue moves toward that axis's colour, along its negative side toward the opposite
+                // hue; the distance from the origin sets the strength. Mixed in OKLab at fixed lightness.
+                const hues = th.axes.map(c => { const [, a, b] = srgbToOklab(c); return Math.atan2(b, a); });
+                const P3 = [X, Y, Z].slice(0, cols.length);
+                const radius = new Float32Array(n);
+                for (let i = 0; i < n; i++) radius[i] = Math.hypot(...P3.map(c => c[i]));
+                const r99 = percentile(radius, 0.99) || 1;
+                colors = Array.from({length: n}, (_, i) => {
+                    let a = 0, b = 0;
+                    P3.forEach((c, k) => { a += c[i] / r99 * Math.cos(hues[k]); b += c[i] / r99 * Math.sin(hues[k]); });
+                    const h = Math.atan2(b, a);
+                    const L = th.pcaL + th.pcaLAmp * Math.cos(h - 95 * Math.PI / 180);
+                    const [r, g, bl] = oklchToRgb(L, th.pcaC * Math.min(1, Math.hypot(a, b)) ** 0.55, h);
+                    return `rgb(${r},${g},${bl})`;
+                });
             }
         }
 
@@ -326,12 +369,7 @@
                 sy[i] = q[1];
                 depth[i] = q[2];
             }
-            if (state.color === "act") {
-                order = actOrder; // the strongest points on top
-            } else {
-                if (order === actOrder) order = actOrder.slice();
-                order.sort((a, b) => depth[a] - depth[b]); // far points first
-            }
+            order.sort((a, b) => depth[a] - depth[b]); // far points first
         }
 
         function draw() {
@@ -340,45 +378,58 @@
             project(P);
             g2.setTransform(dpr, 0, 0, dpr, 0, 0);
             g2.clearRect(0, 0, W, H);
-            // Axis lines through the origin along the selected PCs, behind the points
-            const axisEnds = state.axes.map((k, a) => {
+            // Axis lines through the origin along the selected PCs, cut into pieces, and the "PC<n>" labels
+            // just past their positive ends. In 3D every piece and label is drawn at its own depth among the
+            // points, so nearer points cover them; in 2D the lines go behind the points and the labels on top.
+            const flat = !is3d(), SEG = 24, extras = [];
+            state.axes.forEach((k, a) => {
                 const at = t => P(a === 0 ? t : 0, a === 1 ? t : 0, a === 2 ? t : 0);
-                return {k, color: th.axes[a], from: at(-extent), to: at(extent), label: at(1.04 * extent)};
+                let prev = at(-extent);
+                for (let j = 1; j <= SEG; j++) {
+                    const cur = at(extent * (2 * j / SEG - 1));
+                    extras.push({line: [prev[0], prev[1], cur[0], cur[1]], z: flat ? -Infinity : (prev[2] + cur[2]) / 2, color: th.axes[a]});
+                    prev = cur;
+                }
+                const q = at(1.04 * extent);
+                extras.push({text: `PC${k + 1}`, x: q[0], y: q[1], z: flat ? Infinity : q[2], color: th.axes[a]});
             });
-            g2.globalAlpha = 0.5;
-            g2.lineWidth = 1.2;
-            for (const e of axisEnds) {
-                g2.strokeStyle = e.color;
-                g2.beginPath();
-                g2.moveTo(e.from[0], e.from[1]);
-                g2.lineTo(e.to[0], e.to[1]);
-                g2.stroke();
-            }
-            g2.globalAlpha = 1;
-            // The points, far to near
-            g2.lineWidth = 0.6;
-            g2.strokeStyle = th.outline;
-            for (const i of order) {
-                g2.beginPath();
-                g2.arc(sx[i], sy[i], radii[i], 0, 2 * Math.PI);
-                g2.fillStyle = colors[i];
-                g2.fill();
-                g2.stroke();
-            }
-            // Axis labels just past the positive ends, on top
+            extras.sort((u, v) => u.z - v.z);
             const fontPx = Math.max(9, Math.min(16, 0.07 * extent * scale * state.zoom));
             g2.font = `600 ${fontPx.toFixed(1)}px system-ui, sans-serif`;
             g2.textAlign = "center";
             g2.textBaseline = "middle";
             g2.lineJoin = "round";
-            for (const e of axisEnds) {
-                const text = `PC${e.k + 1}`;
-                g2.lineWidth = 3;
-                g2.strokeStyle = th.bg;
-                g2.strokeText(text, e.label[0], e.label[1]);
-                g2.fillStyle = e.color;
-                g2.fillText(text, e.label[0], e.label[1]);
+            g2.lineCap = "butt";
+            const drawExtra = e => {
+                if (e.line) {
+                    g2.globalAlpha = 0.5;
+                    g2.lineWidth = 1.2;
+                    g2.strokeStyle = e.color;
+                    g2.beginPath();
+                    g2.moveTo(e.line[0], e.line[1]);
+                    g2.lineTo(e.line[2], e.line[3]);
+                    g2.stroke();
+                } else {
+                    g2.globalAlpha = 1;
+                    g2.lineWidth = 3;
+                    g2.strokeStyle = th.bg;
+                    g2.strokeText(e.text, e.x, e.y);
+                    g2.fillStyle = e.color;
+                    g2.fillText(e.text, e.x, e.y);
+                }
+            };
+            // Far to near: points, line pieces and labels in one depth order
+            let x = 0;
+            for (const i of order) {
+                while (x < extras.length && extras[x].z < depth[i]) drawExtra(extras[x++]);
+                g2.globalAlpha = th.pointAlpha;
+                g2.beginPath();
+                g2.arc(sx[i], sy[i], radii[i], 0, 2 * Math.PI);
+                g2.fillStyle = colors[i];
+                g2.fill();
             }
+            while (x < extras.length) drawExtra(extras[x++]);
+            g2.globalAlpha = 1;
             const sel = state.hovered >= 0 ? state.hovered : state.pinned;
             if (sel >= 0) {
                 g2.beginPath();
