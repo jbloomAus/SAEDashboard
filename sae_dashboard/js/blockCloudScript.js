@@ -9,6 +9,7 @@
             pcaLo: 0.1, pcaSpan: 0.75,   // darker PCA-RGB, so points read on white
             outline: "rgba(0,0,0,0.35)",
             ring: "#111827", ringInner: "#ffffff",
+            dot: "#111827", bg: "#ffffff",
             hist: {fg: "#444", grid: "#eee", line: "black", pos: "rgba(0,0,255,0.5)", neg: "rgba(255,0,0,0.5)"},
         },
         dark: {
@@ -17,6 +18,7 @@
             pcaLo: 0.25, pcaSpan: 0.75,
             outline: "rgba(0,0,0,0.45)",
             ring: "#ffffff", ringInner: "#111827",
+            dot: "#f8fafc", bg: "#151922",
             hist: {fg: "#c9ced8", grid: "#2c313c", line: "#e5e7eb", pos: "rgba(96,165,250,0.9)", neg: "rgba(248,113,113,0.9)"},
         },
     };
@@ -293,7 +295,10 @@
             rotateChip.title = state.rotate && is3d() ? "Stop rotating" : "Rotate";
             rotateChip.classList.toggle("bc-on", state.rotate && is3d());
             rotateChip.disabled = !is3d();
-            colorChip.textContent = state.color === "pca" ? "color: position" : "color: activation";
+            colorChip.textContent = state.color === "pca" ? "color: pca" : "color: activation";
+            colorChip.title = state.color === "pca"
+                ? "PCA-RGB: color = position on the three shown PCs"
+                : "color = activation strength (turbo)";
         }
 
         // ! Canvas
@@ -310,29 +315,23 @@
         const info = el("div", "bc-info", panel);
 
         // Display coordinates of the selected PCs (centred), colours and sizes
-        let X, Y, Z, colors, scale = 1;
+        let X, Y, Z, colors, scale = 1, extent = 1;
         const radii = Array.from(flags, f => (f & FLAG_TOP ? 2.8 : 2.0));
         const sx = new Float32Array(n), sy = new Float32Array(n), depth = new Float32Array(n);
         let order = new Uint32Array(n).map((_, i) => i);
 
         function prepare() {
             const cols = state.axes.map(column);
-            // Fit the 0.25-99.75th percentile box of the selected PCs, centred on the box: clouds are often
-            // skewed, with long arms towards the top activations, which a mean and a radius fit badly and
-            // tighter percentiles cut off
-            const lows = cols.map(c => percentile(c, 0.0025)), highs = cols.map(c => percentile(c, 0.9975));
-            const mid = lows.map((l, k) => (l + highs[k]) / 2);
-            const spans = highs.map((h, k) => Math.max(h - lows[k], 1e-9));
-            X = cols[0].map(v => v - mid[0]);
-            Y = cols.length > 1 ? cols[1].map(v => v - mid[1]) : new Float32Array(n);
-            Z = cols.length > 2 ? cols[2].map(v => v - mid[2]) : new Float32Array(n);
-            if (cols.length === 3) {
-                // Any rotation can turn the two widest spans onto one screen axis
-                const [a, b] = [...spans].sort((u, v) => v - u);
-                scale = 0.8 * Math.min(W, H) / Math.hypot(a, b);
-            } else {
-                scale = 0.86 * Math.min(W / spans[0], H / (spans[1] || spans[0]));
-            }
+            // The view is centred on the block's origin (where a zero code lands), and rotation orbits it.
+            // Its extent is 1.15x the 99th percentile of the points' L-inf distance from the origin.
+            const o = state.axes.map(k => d.origin[k] || 0);
+            X = cols[0].map(v => v - o[0]);
+            Y = cols.length > 1 ? cols[1].map(v => v - o[1]) : new Float32Array(n);
+            Z = cols.length > 2 ? cols[2].map(v => v - o[2]) : new Float32Array(n);
+            const linf = new Float32Array(n);
+            for (let i = 0; i < n; i++) linf[i] = Math.max(Math.abs(X[i]), Math.abs(Y[i]), Math.abs(Z[i]));
+            extent = 1.15 * (percentile(linf, 0.99) || 1);
+            scale = 0.42 * Math.min(W, H) / extent;
             const th = theme();
             if (state.color === "act") {
                 let max = 0;
@@ -349,28 +348,53 @@
             }
         }
 
-        function project() {
+        function camera() {
             const yaw = is3d() ? state.yaw : 0, pitch = is3d() ? state.pitch : 0;
             const cy = Math.cos(yaw), syw = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
             const s = scale * state.zoom, D = 3.5 * Math.min(W, H);
-            for (let i = 0; i < n; i++) {
-                const x1 = cy * X[i] + syw * Z[i];
-                const z1 = -syw * X[i] + cy * Z[i];
-                const y2 = cp * Y[i] - sp * z1;
-                const z2 = sp * Y[i] + cp * z1;
+            // (x, y, z) around the origin -> [screen x, screen y, depth (larger is nearer), perspective factor]
+            return (x, y, z) => {
+                const x1 = cy * x + syw * z;
+                const z1 = -syw * x + cy * z;
+                const y2 = cp * y - sp * z1;
+                const z2 = sp * y + cp * z1;
                 const persp = D / (D - z2 * s);
-                sx[i] = W / 2 + x1 * s * persp;
-                sy[i] = H / 2 - y2 * s * persp;
-                depth[i] = z2;
+                return [W / 2 + x1 * s * persp, H / 2 - y2 * s * persp, z2, persp];
+            };
+        }
+
+        function project(P) {
+            for (let i = 0; i < n; i++) {
+                const q = P(X[i], Y[i], Z[i]);
+                sx[i] = q[0];
+                sy[i] = q[1];
+                depth[i] = q[2];
             }
             order.sort((a, b) => depth[a] - depth[b]); // far points first
         }
 
         function draw() {
             const th = theme();
-            project();
+            const P = camera();
+            project(P);
             g2.setTransform(dpr, 0, 0, dpr, 0, 0);
             g2.clearRect(0, 0, W, H);
+            // Axis lines through the origin along the selected PCs, behind the points
+            const axisEnds = state.axes.map((k, a) => {
+                const at = t => P(a === 0 ? t : 0, a === 1 ? t : 0, a === 2 ? t : 0);
+                return {k, color: th.axes[a], from: at(-extent), to: at(extent), label: at(1.04 * extent)};
+            });
+            g2.globalAlpha = 0.5;
+            g2.lineWidth = 1.2;
+            for (const e of axisEnds) {
+                g2.strokeStyle = e.color;
+                g2.beginPath();
+                g2.moveTo(e.from[0], e.from[1]);
+                g2.lineTo(e.to[0], e.to[1]);
+                g2.stroke();
+            }
+            g2.globalAlpha = 1;
+            // The points, far to near
             g2.lineWidth = 0.6;
             g2.strokeStyle = th.outline;
             for (const i of order) {
@@ -379,6 +403,29 @@
                 g2.fillStyle = colors[i];
                 g2.fill();
                 g2.stroke();
+            }
+            // The origin dot, on top so the cloud never hides it, with a rim in the background colour
+            const O = P(0, 0, 0);
+            g2.beginPath();
+            g2.arc(O[0], O[1], 0.042 * extent * scale * state.zoom * O[3], 0, 2 * Math.PI);
+            g2.fillStyle = th.dot;
+            g2.fill();
+            g2.lineWidth = 1.5;
+            g2.strokeStyle = th.bg;
+            g2.stroke();
+            // Axis labels just past the positive ends, on top
+            const fontPx = Math.max(9, Math.min(16, 0.07 * extent * scale * state.zoom));
+            g2.font = `600 ${fontPx.toFixed(1)}px system-ui, sans-serif`;
+            g2.textAlign = "center";
+            g2.textBaseline = "middle";
+            g2.lineJoin = "round";
+            for (const e of axisEnds) {
+                const text = `PC${e.k + 1}`;
+                g2.lineWidth = 3;
+                g2.strokeStyle = th.bg;
+                g2.strokeText(text, e.label[0], e.label[1]);
+                g2.fillStyle = e.color;
+                g2.fillText(text, e.label[0], e.label[1]);
             }
             const sel = state.hovered >= 0 ? state.hovered : state.pinned;
             if (sel >= 0) {
