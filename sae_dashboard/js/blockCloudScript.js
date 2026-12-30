@@ -1,34 +1,19 @@
 // ! Using `DATA.blockCloudData` to draw the point cloud of a BSF block, linked to the sequences
 
 (function () {
-    // Axis colours (x, y, z) and point styling, per theme
-    const THEMES = {
-        light: {
-            axes: ["#dc2626", "#16a34a", "#2563eb"],
-            idle: "#9ca3af",
-            pcaLo: 0.1, pcaSpan: 0.75,   // darker PCA-RGB, so points read on white
-            outline: "rgba(0,0,0,0.35)",
-            ring: "#111827", ringInner: "#ffffff",
-            dot: "#111827", bg: "#ffffff",
-            hist: {fg: "#444", grid: "#eee", line: "black", pos: "rgba(0,0,255,0.5)", neg: "rgba(255,0,0,0.5)"},
-        },
-        dark: {
-            axes: ["#f87171", "#34d399", "#60a5fa"],
-            idle: "#6b7280",
-            pcaLo: 0.25, pcaSpan: 0.75,
-            outline: "rgba(0,0,0,0.45)",
-            ring: "#ffffff", ringInner: "#111827",
-            dot: "#f8fafc", bg: "#151922",
-            hist: {fg: "#c9ced8", grid: "#2c313c", line: "#e5e7eb", pos: "rgba(96,165,250,0.9)", neg: "rgba(248,113,113,0.9)"},
-        },
+    // Axis colours (x, y, z) and point styling
+    const TH = {
+        axes: ["#dc2626", "#16a34a", "#2563eb"],
+        idle: "#9ca3af",
+        pcaLo: 0.1, pcaSpan: 0.75,   // darker PCA-RGB, so points read on white
+        outline: "rgba(0,0,0,0.35)",
+        ring: "#111827", ringInner: "#ffffff",
+        bg: "#ffffff",
+        ramp: [[0.9, 0.07, 72], [0.62, 0.18, 52]],  // OKLCH, pale to deep orange (the sequences' highlight hue)
     };
     const FLAG_TOP = 1;
     const BINS = 25;
     const ROTATE_SPEED = 0.25; // radians per second about the vertical axis
-    const THEME_KEY = "sae-dashboard-theme";
-
-    const isDark = () => document.documentElement.classList.contains("sae-dark");
-    const theme = () => THEMES[isDark() ? "dark" : "light"];
 
     // Typed arrays from base64-encoded little-endian bytes
     function fromBase64(b64, dtype) {
@@ -58,15 +43,29 @@
         return sign * (1 + f / 1024) * Math.pow(2, e - 15);
     }
 
-    // Polynomial approximation of the turbo colormap
-    function turbo(t) {
-        t = Math.min(1, Math.max(0, t));
-        const t2 = t * t, t3 = t2 * t, t4 = t3 * t, t5 = t4 * t;
-        const r = 0.13572138 + 4.6153926 * t - 42.66032258 * t2 + 132.13108234 * t3 - 152.94239396 * t4 + 59.28637943 * t5;
-        const g = 0.09140261 + 2.19418839 * t + 4.84296658 * t2 - 14.18503333 * t3 + 4.27729857 * t4 + 2.82956604 * t5;
-        const b = 0.1066733 + 12.64194608 * t - 60.58204836 * t2 + 110.36276771 * t3 - 89.90310912 * t4 + 27.34824973 * t5;
-        const c = v => Math.round(255 * Math.min(1, Math.max(0, v)));
-        return `rgb(${c(r)},${c(g)},${c(b)})`;
+    // Single-hue ramp between two OKLCH stops, interpolated in OKLab so lightness changes evenly
+    function oklabToRgb(L, a, b) {
+        const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3;
+        const m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3;
+        const s = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3;
+        const lin = [
+            4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+            -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+            -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+        ];
+        return lin.map(c => {
+            c = Math.min(1, Math.max(0, c));
+            return Math.round(255 * (c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055));
+        });
+    }
+    function rampLut([lo, hi], steps = 256) {
+        const lab = ([L, C, h]) => [L, C * Math.cos(h * Math.PI / 180), C * Math.sin(h * Math.PI / 180)];
+        const [a, b] = [lab(lo), lab(hi)];
+        return Array.from({length: steps}, (_, i) => {
+            const t = i / (steps - 1);
+            const [r, g, bl] = oklabToRgb(...a.map((v, k) => v + t * (b[k] - v)));
+            return `rgb(${r},${g},${bl})`;
+        });
     }
 
     function percentile(values, q) {
@@ -86,40 +85,6 @@
         return e;
     }
 
-    // ! Theme: one class on <html>, remembered in localStorage (light by default)
-    function storedTheme() {
-        try { return window.localStorage.getItem(THEME_KEY); } catch (e) { return null; }
-    }
-    function restyleHistograms() {
-        // The upstream Plotly histograms draw their axes in fixed colours
-        const t = theme().hist;
-        document.querySelectorAll(".plotly-hist").forEach(h => {
-            if (!h.data || typeof Plotly === "undefined") return;
-            Plotly.relayout(h, {
-                "font.color": t.fg,
-                "xaxis.gridcolor": t.grid, "yaxis.gridcolor": t.grid,
-                "xaxis.zerolinecolor": t.grid, "yaxis.zerolinecolor": t.grid,
-                "shapes[0].line.color": t.line, "shapes[1].line.color": t.line,
-            });
-            if (h.id.startsWith("histogram-logits") && h.data.length === 2) {
-                // Positive logits (blue) are trace 0, negative (red) trace 1
-                Plotly.restyle(h, {"marker.color": [t.pos, t.neg]}, [0, 1]);
-            }
-        });
-    }
-    function setTheme(dark) {
-        document.documentElement.classList.toggle("sae-dark", dark);
-        try { window.localStorage.setItem(THEME_KEY, dark ? "dark" : "light"); } catch (e) { /* no storage */ }
-        restyleHistograms();
-        if (window.BLOCK_CLOUD) window.BLOCK_CLOUD.restyle();
-    }
-    if (!window.BLOCK_CLOUD_THEME_SET) {
-        window.BLOCK_CLOUD_THEME_SET = true;
-        document.documentElement.classList.toggle("sae-dark", storedTheme() === "dark");
-    }
-    const MOON = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M6 .5a7.5 7.5 0 1 0 9.5 9.5A6 6 0 0 1 6 .5z"/></svg>';
-    const SUN = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="8" cy="8" r="3.2" fill="currentColor"/><g stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M8 .8v2M8 13.2v2M.8 8h2M13.2 8h2M2.9 2.9l1.4 1.4M11.7 11.7l1.4 1.4M2.9 13.1l1.4-1.4M11.7 4.3l1.4-1.4"/></g></svg>';
-
     // Hovering or clicking a token with a point (in any sequence) talks to the current block cloud.
     // These listeners are added once; `window.BLOCK_CLOUD` is replaced every time a feature is drawn.
     if (!window.BLOCK_CLOUD_LISTENERS) {
@@ -138,22 +103,6 @@
             if (tok && window.BLOCK_CLOUD) window.BLOCK_CLOUD.pin(+tok.dataset.pt, false);
         });
     }
-
-    if (!document.getElementById("sae-theme-toggle")) {
-        const button = el("button", null, document.body);
-        button.id = "sae-theme-toggle";
-        button.type = "button";
-        const show = () => {
-            button.innerHTML = isDark() ? SUN : MOON;
-            button.title = isDark() ? "Light theme" : "Dark theme";
-        };
-        show();
-        button.addEventListener("click", () => {
-            setTheme(!isDark());
-            show();
-        });
-    }
-    if (isDark()) restyleHistograms();
 
     Object.entries(DATA.blockCloudData || {}).forEach(([idSuffix, d]) => {
         const root = document.getElementById(`block-cloud-${idSuffix}`);
@@ -176,6 +125,7 @@
         const B = d.blockSize, n = d.n, w = d.ctxWidth, h = (d.ctxWidth - 1) / 2;
         const coords = fromBase64(d.coords, d.coordsDtype);
         const acts = fromBase64(d.acts, "f4");
+        const maxAct = acts.reduce((m, v) => Math.max(m, v), 0);
         const flags = fromBase64(d.flags, "u1");
         const ctx = fromBase64(d.ctx, "i4");
         // Token strings, with line breaks and tabs made visible so contexts stay on one line
@@ -237,7 +187,7 @@
         });
 
         function showTiles() {
-            const th = theme();
+            const th = TH;
             const oldest = state.axes.length === 3 ? state.axes[state.age.indexOf(Math.min(...state.age))] : -1;
             tileEls.forEach((t, k) => {
                 const axis = state.axes.indexOf(k);
@@ -290,6 +240,10 @@
             showControls();
             draw();
         });
+        const legend = el("span", "bc-legend", bar);
+        el("span", "bc-num", legend).textContent = "0";
+        const legendBar = el("span", "bc-legend-bar", legend);
+        el("span", "bc-num", legend).textContent = maxAct >= 100 ? maxAct.toFixed(0) : maxAct >= 10 ? maxAct.toFixed(1) : maxAct.toFixed(2);
         function showControls() {
             rotateChip.textContent = "\u21bb rotate";
             rotateChip.title = state.rotate && is3d() ? "Stop rotating" : "Rotate";
@@ -298,7 +252,8 @@
             colorChip.textContent = state.color === "pca" ? "color: pca" : "color: activation";
             colorChip.title = state.color === "pca"
                 ? "PCA-RGB: color = position on the three shown PCs"
-                : "color = activation strength (turbo)";
+                : "color = activation strength (light to dark)";
+            legend.style.display = state.color === "act" ? "" : "none";
         }
 
         // ! Canvas
@@ -316,6 +271,7 @@
 
         // Display coordinates of the selected PCs (centred), colours and sizes
         let X, Y, Z, colors, scale = 1, extent = 1;
+        const actOrder = new Uint32Array(n).map((_, i) => i).sort((a, b) => acts[a] - acts[b]);
         const radii = Array.from(flags, f => (f & FLAG_TOP ? 2.8 : 2.0));
         const sx = new Float32Array(n), sy = new Float32Array(n), depth = new Float32Array(n);
         let order = new Uint32Array(n).map((_, i) => i);
@@ -332,11 +288,11 @@
             for (let i = 0; i < n; i++) linf[i] = Math.max(Math.abs(X[i]), Math.abs(Y[i]), Math.abs(Z[i]));
             extent = 1.15 * (percentile(linf, 0.99) || 1);
             scale = 0.42 * Math.min(W, H) / extent;
-            const th = theme();
+            const th = TH;
             if (state.color === "act") {
-                let max = 0;
-                for (let i = 0; i < n; i++) max = Math.max(max, acts[i]);
-                colors = Array.from(acts, v => turbo(v / (max || 1)));
+                const lut = rampLut(th.ramp);
+                colors = Array.from(acts, v => lut[Math.round(255 * Math.min(1, Math.max(0, v / (maxAct || 1))))]);
+                legendBar.style.background = `linear-gradient(to right, ${lut.filter((_, i) => i % 32 === 0 || i === 255).join(", ")})`;
             } else {
                 // Position: each displayed PC drives one of red, green, blue, over a common span
                 const lows = cols.map(c => percentile(c, 0.01));
@@ -370,11 +326,16 @@
                 sy[i] = q[1];
                 depth[i] = q[2];
             }
-            order.sort((a, b) => depth[a] - depth[b]); // far points first
+            if (state.color === "act") {
+                order = actOrder; // the strongest points on top
+            } else {
+                if (order === actOrder) order = actOrder.slice();
+                order.sort((a, b) => depth[a] - depth[b]); // far points first
+            }
         }
 
         function draw() {
-            const th = theme();
+            const th = TH;
             const P = camera();
             project(P);
             g2.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -404,15 +365,6 @@
                 g2.fill();
                 g2.stroke();
             }
-            // The origin dot, on top so the cloud never hides it, with a rim in the background colour
-            const O = P(0, 0, 0);
-            g2.beginPath();
-            g2.arc(O[0], O[1], 0.042 * extent * scale * state.zoom * O[3], 0, 2 * Math.PI);
-            g2.fillStyle = th.dot;
-            g2.fill();
-            g2.lineWidth = 1.5;
-            g2.strokeStyle = th.bg;
-            g2.stroke();
             // Axis labels just past the positive ends, on top
             const fontPx = Math.max(9, Math.min(16, 0.07 * extent * scale * state.zoom));
             g2.font = `600 ${fontPx.toFixed(1)}px system-ui, sans-serif`;
@@ -604,11 +556,6 @@
                 state.pinned = state.pinned === i ? -1 : i;
                 state.hovered = -1;
                 showSelected(fromPlot);
-            },
-            restyle() {
-                prepare();
-                showTiles();
-                redraw();
             },
         };
 

@@ -1,5 +1,13 @@
-/* Block point cloud (BSFs only). Colours come from the theme variables in theme.css */
+/* Block point cloud (BSFs only) */
 .block-cloud {
+    --sae-panel-bg: #fff;
+    --sae-chip-bg: #f9fafb;
+    --sae-border: #e5e7eb;
+    --sae-fg: #1f2937;
+    --sae-muted: #6b7280;
+    --sae-accent: #2563eb;
+    --sae-ctx-bg: #fde68a;
+    --sae-ctx-fg: #111827;
     margin-bottom: 25px;
 }
 .block-cloud .bc-panel {
@@ -77,6 +85,7 @@
 /* Controls */
 .block-cloud .bc-bar {
     display: flex;
+    align-items: center;
     gap: 4px;
     margin-bottom: 4px;
 }
@@ -159,7 +168,7 @@
     cursor: crosshair;
 }
 .token.bc-linked {
-    outline: 2px solid var(--sae-link);
+    outline: 2px solid #2563eb;
     outline-offset: 1px;
 }
 /* No text selection anywhere while the cloud is being dragged */
@@ -168,4 +177,18 @@ html.bc-dragging * {
     user-select: none;
     -webkit-user-select: none;
     cursor: grabbing;
+}
+/* Activation colour legend: 0, the ramp, the block's max activation */
+.block-cloud .bc-legend {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: 4px;
+}
+.block-cloud .bc-legend-bar {
+    display: inline-block;
+    width: 64px;
+    height: 7px;
+    border-radius: 2px;
+    border: 1px solid var(--sae-border);
 }
