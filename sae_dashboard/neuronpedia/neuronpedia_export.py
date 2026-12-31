@@ -13,6 +13,7 @@ layout expected by Neuronpedia's bulk-import tooling:
         source.jsonl
         features/{batch_name}.jsonl.gz
         activations/{batch_name}.jsonl.gz
+        block_clouds/{batch_name}.jsonl.gz   (block-sparse featurizers only)
 
 The dataclasses here mirror those in the ``neuronpedia-utils`` package
 (``neuronpedia_utils.db_models.*``). They are inlined intentionally because
@@ -111,6 +112,48 @@ class Feature:
     logits_hist_data_bar_values: List[float] = field(default_factory=list)
     decoder_weights_dist: List[float] = field(default_factory=list)
     sourceSetName: Optional[str] = None
+
+
+@dataclass
+class BlockCloud:
+    """
+    The point cloud of one block of a block-sparse featurizer (BSF), whose feature row is the
+    block (activation = the norm of the block's code). Neuronpedia has no table for these yet:
+    the rows are written to their own ``block_clouds/`` files, so the feature and activation
+    files keep the schema Neuronpedia imports today.
+
+    The fields are ``BlockCloudData``'s, with the context token ids as indices into
+    ``contextStrs``. ``pcLogits`` has one entry per principal axis, with the logits fields of a
+    feature row (``pos_str``, ``pos_values``, ``neg_str``, ``neg_values``,
+    ``logits_hist_data_bar_heights``, ``logits_hist_data_bar_values``).
+    ``activationPointIds[k]`` gives the point of each token of activation ``activationIds[k]``
+    (-1 for none).
+    """
+
+    modelId: str
+    layer: str
+    index: str
+    blockSize: int
+    latentIndices: List[int]
+    nPoints: int
+    nFire: int
+    coords: str
+    coordsDtype: str
+    acts: str
+    flags: str
+    rows: str
+    positions: str
+    context: str
+    contextHalf: int
+    contextStrs: List[str]
+    explainedVarianceRatio: List[float]
+    origin: List[float]
+    codeToCoords: List[List[float]]
+    pcLogits: List[Dict[str, Any]]
+    activationIds: List[str]
+    activationPointIds: List[List[int]]
+    creatorId: Optional[str] = None
+    createdAt: datetime = field(default_factory=datetime.now)
 
 
 @dataclass
@@ -518,6 +561,7 @@ def _process_batch(
 ) -> None:
     activations: List[Activation] = []
     features: List[Feature] = []
+    block_clouds: List[BlockCloud] = []
 
     for feature_data in batch_data["features"]:
         has_vector = bool(feature_data.get("vector"))
@@ -559,6 +603,8 @@ def _process_batch(
         )
 
         max_act_approx = 0.0
+        activation_ids: List[str] = []
+        activation_point_ids: List[List[int]] = []
         for activation_data in feature_data["activations"]:
             if cfg.zero_out_bos_token:
                 _zero_out_bos_inplace(
@@ -574,9 +620,12 @@ def _process_batch(
             if max_value > max_act_approx:
                 max_act_approx = max_value
 
+            activation_id = cuid_generator.generate()
+            activation_ids.append(activation_id)
+            activation_point_ids.append(activation_data.get("point_ids") or [])
             activations.append(
                 Activation(
-                    id=cuid_generator.generate(),
+                    id=activation_id,
                     tokens=activation_data["tokens"],
                     modelId=cfg.model_name,
                     layer=source_id,
@@ -606,6 +655,37 @@ def _process_batch(
             new_feature.vectorDefaultSteerStrength = max_act_approx
         features.append(new_feature)
 
+        cloud = feature_data.get("block_cloud")
+        if cloud is not None:
+            block_clouds.append(
+                BlockCloud(
+                    modelId=cfg.model_name,
+                    layer=source_id,
+                    index=feature_data["feature_index"],
+                    blockSize=cloud["block_size"],
+                    latentIndices=cloud["latent_indices"],
+                    nPoints=cloud["n_points"],
+                    nFire=cloud["n_fire"],
+                    coords=cloud["coords"],
+                    coordsDtype=cloud["coords_dtype"],
+                    acts=cloud["acts"],
+                    flags=cloud["flags"],
+                    rows=cloud["rows"],
+                    positions=cloud["positions"],
+                    context=cloud["context"],
+                    contextHalf=cloud["context_half"],
+                    contextStrs=cloud["context_strs"],
+                    explainedVarianceRatio=cloud["explained_variance_ratio"],
+                    origin=cloud["origin"],
+                    codeToCoords=cloud["code_to_coords"],
+                    pcLogits=cloud["pc_logits"],
+                    activationIds=activation_ids,
+                    activationPointIds=activation_point_ids,
+                    creatorId=cfg.creator_id,
+                    createdAt=created_at,
+                )
+            )
+
     features_dir = os.path.join(source_dir, "features")
     os.makedirs(features_dir, exist_ok=True)
     features_file_path = os.path.join(features_dir, f"{batch_file_name}.jsonl")
@@ -617,6 +697,15 @@ def _process_batch(
     activations_file_path = os.path.join(activations_dir, f"{batch_file_name}.jsonl")
     _dump_jsonl(activations, activations_file_path)
     _gzip_in_place(activations_file_path)
+
+    if block_clouds:
+        block_clouds_dir = os.path.join(source_dir, "block_clouds")
+        os.makedirs(block_clouds_dir, exist_ok=True)
+        block_clouds_file_path = os.path.join(
+            block_clouds_dir, f"{batch_file_name}.jsonl"
+        )
+        _dump_jsonl(block_clouds, block_clouds_file_path)
+        _gzip_in_place(block_clouds_file_path)
 
 
 def _zero_out_bos_inplace(

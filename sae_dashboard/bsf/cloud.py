@@ -376,6 +376,7 @@ def attach_block_clouds(
 
     Q, R = decoder_bases(sae, encoder.blocks)  # type: ignore[arg-type]
     R_np = R.cpu().numpy().astype(np.float64)
+    latents = block_latents(sae)  # type: ignore[arg-type]
     f = "<f2" if cfg.coord_dtype == "float16" else "<f4"
 
     for i, g in enumerate(blocks):
@@ -438,6 +439,9 @@ def attach_block_clouds(
                 float(v / total) if total > 0 else 0.0 for v in variance
             ],
             origin=[float(x) for x in (-center) @ components.T],
+            # coords = (z @ R.T - center) @ components.T = z @ (components @ R).T + origin
+            latent_indices=[int(x) for x in latents[int(g)]],
+            code_to_coords=(components @ R_np[i]).tolist(),
             n_fire=int(stats.n_fire[i]),
             pc_logits_tables=pc_tables,
             pc_logits_histograms=pc_hists,

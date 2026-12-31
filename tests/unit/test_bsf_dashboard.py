@@ -1,4 +1,6 @@
 import base64
+import gzip
+import json
 import math
 from pathlib import Path
 
@@ -35,6 +37,20 @@ from sae_dashboard.components_config import BlockCloudConfig, SequencesConfig
 from sae_dashboard.data_parsing_fns import get_prompt_data
 from sae_dashboard.data_writing_fns import save_feature_centric_vis
 from sae_dashboard.layout import SaeVisLayoutConfig
+from sae_dashboard.neuronpedia.neuronpedia_converter import NeuronpediaConverter
+from sae_dashboard.neuronpedia.neuronpedia_dashboard import (
+    NeuronpediaDashboardActivation,
+    NeuronpediaDashboardFeature,
+)
+from sae_dashboard.neuronpedia.neuronpedia_export import (
+    Activation,
+    BlockCloud,
+    Feature,
+    NeuronpediaExportConfig,
+    export_neuronpedia_dashboards,
+)
+from sae_dashboard.neuronpedia.neuronpedia_runner import NeuronpediaRunner
+from sae_dashboard.neuronpedia.neuronpedia_runner_config import NeuronpediaRunnerConfig
 from sae_dashboard.sae_vis_data import SaeVisConfig, SaeVisData
 from sae_dashboard.sae_vis_runner import SaeVisRunner
 from sae_dashboard.unembed import get_logit_unembed
@@ -426,6 +442,15 @@ def _check_vis_data(
         )
         np.testing.assert_allclose(acts, norm[rows, positions, g].numpy(), rtol=1e-4)
         assert (acts > 0).all()
+        # The block's latents, and the map from its code to the cloud
+        assert cloud.latent_indices == block_latents(sae)[g].tolist()
+        np.testing.assert_allclose(
+            z[rows, positions, g].numpy() @ np.array(cloud.code_to_coords).T
+            + np.array(cloud.origin),
+            coords,
+            rtol=1e-4,
+            atol=1e-5,
+        )
         np.testing.assert_array_equal(
             ctx[:, cloud.context_half], tokens[rows, positions].numpy()
         )
@@ -507,6 +532,154 @@ def test_bsf_dashboard_end_to_end_jumprelu(
     assert "pcLogits" in html and "TOWARD +" in html
     assert "blockCloudData" in html and "block-cloud-0" in html
     assert "BLOCK POINT CLOUD" in html and "data-pt" in html
+
+
+def _gz_rows(path: Path) -> list[dict]:  # type: ignore[type-arg]
+    with gzip.open(path, "rt") as f:
+        return [json.loads(line) for line in f]
+
+
+def test_bsf_neuronpedia_export_carries_block_clouds(
+    model: HookedTransformer, bsf_tokens: torch.Tensor, tmp_path: Path
+) -> None:
+    """
+    The Neuronpedia export of a BSF: the feature and activation rows keep Neuronpedia's schema,
+    and each block's cloud, principal axes and their logits go to ``block_clouds/``, linked to
+    the block's activation rows token by token.
+    """
+    sae = _make_jumprelu_bsf(model, bsf_tokens)
+    blocks = [0, 3, 5, 11]
+    vis = _run(sae, model, bsf_tokens, blocks)
+    vocab = {i: f"t{i}" for i in range(model.cfg.d_vocab)}
+    n_prompts, seq_len = bsf_tokens.shape
+    dash = tmp_path / "dashboards"
+    dash.mkdir()
+    np_cfg = NeuronpediaRunnerConfig(
+        sae_set="bsf-test",
+        sae_path=HOOK,
+        outputs_dir=str(dash),
+        n_prompts_total=n_prompts,
+        n_tokens_in_prompt=seq_len,
+        huggingface_dataset_path="test/dataset",
+    )
+    np_cfg.model_id, np_cfg.layer = "tiny-stories-1M", 0
+    batch = NeuronpediaConverter.convert_to_np_json(model, vis, np_cfg, vocab)
+    (dash / "batch-0.json").write_text(batch)
+    for f in json.loads(batch)["features"]:
+        assert "block_cloud" in f
+        assert all(len(a["point_ids"]) == len(a["tokens"]) for a in f["activations"])
+
+    source_dir = Path(
+        export_neuronpedia_dashboards(
+            NeuronpediaExportConfig(
+                saedashboard_output_dir=str(dash),
+                exports_dir=str(tmp_path / "exports"),
+                creator_name="Test",
+                creator_id="test-creator",
+                release_id="bsf-test",
+                release_title="BSF test",
+                url="https://example.com",
+                model_name="tiny-stories-1M",
+                neuronpedia_source_set_id="bsf",
+                neuronpedia_source_set_description="BSF",
+                hf_weights_repo_id="org/bsf",
+                hf_weights_path="layer_0/bsf",
+                hook_point="hook_resid_post",
+                layer_num=0,
+                prompts_huggingface_dataset_path="test/dataset",
+                n_prompts_total=n_prompts,
+                n_tokens_in_prompt=seq_len,
+            )
+        )
+    )
+    features = _gz_rows(source_dir / "features" / "batch-0.jsonl.gz")
+    activations = _gz_rows(source_dir / "activations" / "batch-0.jsonl.gz")
+    clouds = _gz_rows(source_dir / "block_clouds" / "batch-0.jsonl.gz")
+    assert all(set(f) == set(Feature.__dataclass_fields__) for f in features)
+    assert all(set(a) == set(Activation.__dataclass_fields__) for a in activations)
+    assert all(set(c) == set(BlockCloud.__dataclass_fields__) for c in clouds)
+    assert [f["index"] for f in features] == [c["index"] for c in clouds] == blocks
+
+    by_id = {a["id"]: a for a in activations}
+    n_linked = 0
+    for c in clouds:
+        g = c["index"]
+        cloud = vis.feature_data_dict[g].block_cloud_data
+        assert isinstance(cloud, BlockCloudData)
+        assert c["layer"] == source_dir.name and c["blockSize"] == BLOCK_SIZE
+        assert c["latentIndices"] == block_latents(sae)[g].tolist()
+        assert c["nPoints"] == cloud.n_points and c["nFire"] == cloud.n_fire
+        assert c["coords"] == cloud.coords and c["codeToCoords"] == cloud.code_to_coords
+        assert c["explainedVarianceRatio"] == cloud.explained_variance_ratio
+        n = c["nPoints"]
+        acts = _decode(c["acts"], "<f4")
+        width = 2 * c["contextHalf"] + 1
+        ctx = _decode(c["context"], "<i4").reshape(n, width)
+        assert ctx.max() < len(c["contextStrs"]) and ctx.min() >= -1
+        want_ctx = _decode(cloud.context, "<i4").reshape(n, width)
+        strs = np.array(c["contextStrs"] + [""])  # index -1 picks the ""
+        want_strs = [vocab[t] if t >= 0 else "" for t in want_ctx.flat]
+        np.testing.assert_array_equal(strs[ctx], np.array(want_strs).reshape(n, width))
+
+        # The block's activation rows, in order, and the point of each of their tokens
+        assert c["activationIds"] == [a["id"] for a in activations if a["index"] == g]
+        assert len(c["activationPointIds"]) == len(c["activationIds"])
+        for aid, point_ids in zip(c["activationIds"], c["activationPointIds"]):
+            row = by_id[aid]
+            assert len(point_ids) == len(row["tokens"])
+            for j, k in enumerate(point_ids):
+                assert (k >= 0) == (row["values"][j] > 0)
+                if k >= 0:
+                    assert math.isclose(acts[k], row["values"][j], abs_tol=1e-4)
+                    assert (
+                        c["contextStrs"][ctx[k, c["contextHalf"]]] == row["tokens"][j]
+                    )
+                    n_linked += 1
+
+        # Each principal axis's logits, under a feature row's field names
+        assert len(c["pcLogits"]) == len(cloud.pc_logits_tables)
+        for pc, table, hist in zip(
+            c["pcLogits"], cloud.pc_logits_tables, cloud.pc_logits_histograms
+        ):
+            assert pc["pos_str"] == [vocab[t] for t in table.top_token_ids]
+            assert pc["neg_str"] == [vocab[t] for t in table.bottom_token_ids]
+            np.testing.assert_allclose(pc["pos_values"], table.top_logits, atol=1e-5)
+            np.testing.assert_allclose(pc["neg_values"], table.bottom_logits, atol=1e-5)
+            np.testing.assert_allclose(
+                pc["logits_hist_data_bar_heights"], hist.bar_heights, atol=1e-5
+            )
+            np.testing.assert_allclose(
+                pc["logits_hist_data_bar_values"], hist.bar_values, atol=1e-5
+            )
+    assert n_linked > 0
+    assert any(len(c["pcLogits"]) == BLOCK_SIZE for c in clouds)
+
+
+def test_neuronpedia_rows_of_ordinary_saes_have_no_bsf_fields() -> None:
+    assert "block_cloud" not in NeuronpediaDashboardFeature().to_dict()
+    assert "point_ids" not in NeuronpediaDashboardActivation().to_dict()
+
+
+def test_neuronpedia_runner_counts_blocks_and_keeps_the_bsf_decoder(
+    tmp_path: Path,
+) -> None:
+    sae = _make_topk_bsf()
+    W_dec = sae.W_dec.detach().clone()
+    runner = NeuronpediaRunner.__new__(NeuronpediaRunner)
+    runner.cfg = NeuronpediaRunnerConfig(
+        sae_set="bsf-test",
+        sae_path=HOOK,
+        outputs_dir=str(tmp_path),
+        huggingface_dataset_path="test/dataset",
+        sae_device="cpu",
+    )
+    runner.sae = sae  # type: ignore[assignment]
+    runner.device_count = 1
+    assert runner.n_dashboard_features() == N_BLOCKS
+    runner._configure_dtypes()
+    assert torch.equal(sae.W_dec, W_dec)
+    runner.sae = _make_standard_sae()  # type: ignore[assignment]
+    assert runner.n_dashboard_features() == 16
 
 
 @pytest.mark.parametrize("show_first_token", [False, True])

@@ -209,7 +209,9 @@ data = SaeVisRunner(cfg).run(encoder=bsf, model=model, tokens=tokens)
 save_feature_centric_vis(sae_vis_data=data, filename="bsf_dashboard.html")
 ```
 
-`n_points` sets the size of each block's uniform sample and `n_top` how many top activations are added; more points make a bigger file (about 100 bytes per point). The prompt-centric view, DFA and the Neuronpedia runner don't support BSFs.
+`n_points` sets the size of each block's uniform sample and `n_top` how many top activations are added; more points make a bigger file (about 100 bytes per point). The prompt-centric view and DFA don't support BSFs.
+
+The Neuronpedia runner exports a BSF with one feature per block, as above: its feature and activation files keep the schema Neuronpedia imports today. Each block's point cloud, principal axes and their logits go to separate `block_clouds/<batch>.jsonl.gz` files, one row per block (see `BlockCloud` in `sae_dashboard/neuronpedia/neuronpedia_export.py`), with the ids of the block's activation rows and the point of each of their tokens, so a viewer can link the two. Each row also carries the block's latent indices and the map from a block code to the cloud's coordinates, so tokens from new text can be placed in the same cloud.
 
 ## Configuration Options
 

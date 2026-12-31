@@ -24,7 +24,7 @@ from transformers import (
     PreTrainedTokenizerBase,
 )
 
-from sae_dashboard.bsf.blocks import check_not_bsf
+from sae_dashboard.bsf.blocks import block_latents, is_bsf
 from sae_dashboard.components_config import (
     ActsHistogramConfig,
     Column,
@@ -478,15 +478,14 @@ class NeuronpediaRunner:
         self.sae.cfg.dataset_path = self.cfg.huggingface_dataset_path  # type: ignore
         self.sae.cfg.context_size = self.cfg.n_tokens_in_prompt  # type: ignore
 
-        check_not_bsf(self.sae)
-
         # Handle architecture as either attribute or method
         architecture = self.sae.cfg.architecture
         if callable(architecture):
             architecture = architecture()
 
-        # Skip fold_W_dec_norm for architectures that don't support this method
-        if architecture in ["temporal", "topk"]:
+        # Skip fold_W_dec_norm for architectures that don't support this method. BSFs don't
+        # need it: their features are blocks, whose activations are the norms of their codes.
+        if architecture in ["temporal", "topk"] or is_bsf(self.sae):
             print("NeuronpediaRunner: Skipping fold_W_dec_norm().")
         else:
             self.sae.fold_W_dec_norm()
@@ -1106,6 +1105,17 @@ class NeuronpediaRunner:
             )
         return tokens
 
+    def n_dashboard_features(self) -> int:
+        """
+        The number of features to make dashboards for: the SAE's latents, or the blocks of a
+        block-sparse featurizer (BSF). A BSF's feature is a block, whose activation is the norm
+        of the block's code; each feature row comes with the block's point cloud
+        (``block_clouds/`` in the Neuronpedia export).
+        """
+        if is_bsf(self.sae):
+            return int(block_latents(self.sae).shape[0])  # type: ignore[arg-type]
+        return self.sae.cfg.d_sae
+
     def get_feature_batches(self) -> list[list[int]]:
         # divide into batches
         feature_idx = torch.tensor(self.target_feature_indexes)
@@ -1213,7 +1223,7 @@ class NeuronpediaRunner:
                 config=wandb_cfg,
             )
 
-        self.n_features = self.sae.cfg.d_sae
+        self.n_features = self.n_dashboard_features()
         assert self.n_features is not None  # for type narrowing
 
         self.target_feature_indexes = list(range(self.n_features))
