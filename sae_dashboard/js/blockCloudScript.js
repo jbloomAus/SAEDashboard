@@ -283,7 +283,7 @@
             hovered: -1,
             hoverFromPlot: false,
             pinned: -1,
-            filter: null, // null: all points; "top": the top activations; {lo, hi}: those activation intervals
+            filter: null, // null: all points; "top": the top activations; else a mask over the activation intervals shown
         };
         const is3d = () => state.axes.length === 3;
         const signed = v => (v >= 0 ? "+" : "\u2212") + Math.abs(v).toFixed(2);
@@ -415,8 +415,9 @@
             draw();
         });
         // The activation filter: one bar per activation interval (its height grows with its number of
-        // points, and in "color: activation" it has the interval's colour). Click a bar to show only its
-        // points, drag across bars for a range, click the only shown bar again for all.
+        // points, and in "color: activation" it has the interval's colour). Clicking a bar adds its interval
+        // to the ones shown or takes it out (the first click shows only that one); a drag across bars adds
+        // or takes out each bar it crosses, as its first bar was; with none left, all points show.
         const filterEl = el("span", "bc-filter", bar);
         const allChip = el("button", "bc-chip", filterEl);
         allChip.type = "button";
@@ -437,7 +438,8 @@
             e.style.width = `${binW}px`;
             e.style.height = `${c ? 3 + 13 * Math.sqrt(c / maxBin) : 1}px`;
             e.title = `activation ${fmtAct(b / NB * maxAct)} \u2013 ${fmtAct((b + 1) / NB * maxAct)}: ${c} points`
-                + " (one of the sequences' INTERVAL groups). Click to show only these, drag for a range.";
+                + " (one of the sequences' INTERVAL groups). Click to show or hide these, drag across bars for several;"
+                + " with none selected, all points show.";
             return e;
         });
         el("span", "bc-num", filterEl).textContent = fmtAct(maxAct);
@@ -447,17 +449,18 @@
             allChip.classList.toggle("bc-on", f === null);
             topChip.classList.toggle("bc-on", f === "top");
             binEls.forEach((e, b) => {
-                const on = f === null || (f !== "top" && b >= f.lo && b <= f.hi);
+                const on = f === null || (f !== "top" && f[b] === 1);
                 e.style.opacity = on ? "1" : "0.25";
                 e.style.background = state.color === "act" ? actLut[Math.round(255 * (b + 0.5) / NB)] : "";
             });
         }
         function setFilter(f) {
-            const same = (a, b) => a === b || (a && b && a !== "top" && b !== "top" && a.lo === b.lo && a.hi === b.hi);
+            if (f !== null && f !== "top" && !f.some(Boolean)) f = null; // none selected: all
+            const same = (a, b) => a === b || (a && b && a !== "top" && b !== "top" && a.every((x, k) => x === b[k]));
             if (same(f, state.filter)) return;
             state.filter = f;
             for (let i = 0; i < n; i++) {
-                visible[i] = f === null ? 1 : f === "top" ? (flags[i] & FLAG_TOP ? 1 : 0) : (binOf[i] >= f.lo && binOf[i] <= f.hi ? 1 : 0);
+                visible[i] = f === null ? 1 : f === "top" ? (flags[i] & FLAG_TOP ? 1 : 0) : f[binOf[i]];
             }
             showFilter();
             redraw();
@@ -466,25 +469,28 @@
             const r = strip.getBoundingClientRect();
             return Math.max(0, Math.min(NB - 1, Math.floor((e.clientX - r.left) / r.width * NB)));
         };
+        // A click or drag paints the bars from its first one to the pointer with the opposite of that first
+        // bar's state, on top of the selection it started from (from "all" or "top", an empty one)
         let pick = null;
+        const paint = j => {
+            const m = Uint8Array.from(pick.base);
+            for (let b = Math.min(pick.start, j); b <= Math.max(pick.start, j); b++) m[b] = pick.value;
+            setFilter(m);
+        };
         strip.addEventListener("pointerdown", e => {
             if (e.button !== 0) return;
             e.preventDefault();
             const j = binAt(e), f = state.filter;
-            pick = {id: e.pointerId, start: j, moved: false, wasOnly: !!f && f !== "top" && f.lo === j && f.hi === j};
+            const base = f === null || f === "top" ? new Uint8Array(NB) : Uint8Array.from(f);
+            pick = {id: e.pointerId, start: j, base, value: base[j] ? 0 : 1};
             try { strip.setPointerCapture(e.pointerId); } catch (err) { /* still works inside the strip */ }
-            setFilter({lo: j, hi: j});
+            paint(j);
         });
         strip.addEventListener("pointermove", e => {
-            if (!pick || e.pointerId !== pick.id) return;
-            const j = binAt(e);
-            if (j !== pick.start) pick.moved = true;
-            setFilter({lo: Math.min(pick.start, j), hi: Math.max(pick.start, j)});
+            if (pick && e.pointerId === pick.id) paint(binAt(e));
         });
         const pickEnd = e => {
-            if (!pick || e.pointerId !== pick.id) return;
-            if (!pick.moved && pick.wasOnly) setFilter(null); // the only shown interval, clicked again
-            pick = null;
+            if (pick && e.pointerId === pick.id) pick = null;
         };
         strip.addEventListener("pointerup", pickEnd);
         strip.addEventListener("pointercancel", pickEnd);
