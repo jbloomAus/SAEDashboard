@@ -435,6 +435,11 @@ def attach_block_clouds(
             positions=b64(pos_np, "<u4"),
             context=b64(_context(tokens_np, rows_np, pos_np, cfg.context_half), "<i4"),
             context_half=cfg.context_half,
+            act_bins=(
+                seq_cfg.n_quantiles
+                if seq_cfg is not None and seq_cfg.n_quantiles > 0
+                else 10
+            ),
             explained_variance_ratio=[
                 float(v / total) if total > 0 else 0.0 for v in variance
             ],

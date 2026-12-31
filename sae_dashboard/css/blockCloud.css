@@ -178,19 +178,56 @@ html.bc-dragging * {
     -webkit-user-select: none;
     cursor: grabbing;
 }
-/* Activation colour legend: 0, the ramp, the block's max activation */
-.block-cloud .bc-legend {
+/* Activation filter: 0, one bar per activation interval, the block's max activation */
+.block-cloud .bc-filter {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    margin-left: 4px;
+    margin-left: auto;
 }
-.block-cloud .bc-legend-bar {
-    display: inline-block;
-    width: 64px;
-    height: 7px;
-    border-radius: 2px;
+.block-cloud .bc-strip {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 1px;
+    height: 16px;
+    padding: 0 1px;
+    border-bottom: 1px solid var(--sae-border);
+    cursor: pointer;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+}
+.block-cloud .bc-bin {
+    display: block;
+    background: var(--sae-muted);
+    border-radius: 1px 1px 0 0;
+}
+/* The point's coordinates on the shown PCs, after its context and activation */
+.block-cloud .bc-coords {
+    margin-left: 8px;
+    white-space: nowrap;
+    font-size: 0.85em;
+}
+/* A short note over the canvas, e.g. that a 2D view does not rotate */
+.block-cloud .bc-hint {
+    position: absolute;
+    top: 6px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: var(--sae-panel-bg);
     border: 1px solid var(--sae-border);
+    border-radius: 3px;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
+    color: var(--sae-fg);
+    font-size: 11px;
+    padding: 2px 8px;
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.3s;
+}
+.block-cloud .bc-hint.bc-show {
+    opacity: 1;
 }
 /* Direction of the logits panels: the block's mean direction or one of its principal axes */
 .bc-dirs {

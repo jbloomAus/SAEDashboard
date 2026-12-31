@@ -816,6 +816,10 @@ class BlockCloudData:
     entry per axis, its sign as in ``coords``), which the logits panels can show in place of the
     block's mean direction.
 
+    ``act_bins`` is the number of equal-width activation intervals (from 0 to the block's max
+    activation) of the activation filter, the sequences' ``n_quantiles``, so that each interval is
+    one of their INTERVAL groups.
+
     ``latent_indices`` are the BSF latents that make up the block, and ``code_to_coords`` maps
     the block's code ``z`` (its ``block_size`` latent activations, in that order) to the cloud:
     ``coords = z @ code_to_coords.T + origin``. Neither is needed to draw the dashboard; they
@@ -834,6 +838,7 @@ class BlockCloudData:
     positions: str = ""
     context: str = ""
     context_half: int = 0
+    act_bins: int = 10
     explained_variance_ratio: list[float] = field(default_factory=list)
     origin: list[float] = field(default_factory=list)
     latent_indices: list[int] = field(default_factory=list)
@@ -892,6 +897,7 @@ class BlockCloudData:
             "strs": strs,
             "evr": [round(v, 6) for v in self.explained_variance_ratio],
             "origin": [round(v, 6) for v in self.origin],
+            "actBins": self.act_bins,
             "width": cfg.width,
             "height": cfg.height,
         }

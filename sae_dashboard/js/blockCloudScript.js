@@ -275,7 +275,7 @@
             axes: [0, 1, 2].filter(k => k < B), // the PCs on x, y and z
             age: [0, 1, 2].filter(k => k < B),  // when each was selected (a 4th replaces the oldest)
             clock: 3,
-            color: "pca",
+            color: "act", // "act": by activation strength; "pca": by position along the shown PCs
             rotate: B >= 3,
             yaw: 0.6,
             pitch: 0.35,
@@ -283,8 +283,41 @@
             hovered: -1,
             hoverFromPlot: false,
             pinned: -1,
+            filter: null, // null: all points; "top": the top activations; {lo, hi}: those activation intervals
         };
         const is3d = () => state.axes.length === 3;
+        const signed = v => (v >= 0 ? "+" : "\u2212") + Math.abs(v).toFixed(2);
+        const fmtAct = v => (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2));
+
+        // The activation intervals of the filter: equal widths from 0 to the block's max activation, as
+        // the sequences' INTERVAL groups, so that each interval is one of those groups
+        const NB = Math.max(1, d.actBins || 10);
+        const binOf = new Uint16Array(n);
+        const binCounts = new Array(NB).fill(0);
+        for (let i = 0; i < n; i++) {
+            binOf[i] = Math.min(NB - 1, Math.floor(acts[i] / (maxAct || 1) * NB));
+            binCounts[binOf[i]]++;
+        }
+        const nTop = flags.reduce((c, f) => c + (f & FLAG_TOP ? 1 : 0), 0);
+        const visible = new Uint8Array(n).fill(1);
+
+        // The tokens at each end of every PC, for the tiles: the most common tokens among the 10% of the
+        // points farthest toward that end (single extreme points are often outliers)
+        const ends = d.evr.map((_, k) => {
+            const idx = Array.from({length: n}, (_, i) => i).sort((a, b) => coords[b * B + k] - coords[a * B + k]);
+            const m = Math.max(10, Math.round(n / 10));
+            const common = list => {
+                const count = new Map();
+                for (const i of list.slice(0, m)) {
+                    const t = tokStr(ctx[i * w + h]).trim();
+                    if (t) count.set(t, (count.get(t) || 0) + 1);
+                }
+                return [...count].sort((a, b) => b[1] - a[1]).slice(0, 6)
+                    .map(([t, c]) => (c > 1 ? `${t} \u00d7${c}` : t)).join("  ");
+            };
+            return [common(idx), common(idx.reverse())];
+        });
+        const logitsOf = (k, key) => (d.pcLogits && d.pcLogits[k] ? d.pcLogits[k][key].slice(0, 6).map(x => x.symbol).join("  ") : "");
 
         // ! PC tiles: one per PC, with its variance and a histogram of the points along it
         let lo = 0, hi = 0;
@@ -329,8 +362,15 @@
                 t.classList.toggle("bc-on", axis >= 0);
                 t.style.setProperty("--tile-c", color);
                 t.querySelector(".bc-tile-axis").textContent = axis >= 0 ? "xyz"[axis] : "+";
-                t.title = `PC${k + 1} \u00b7 ${(100 * d.evr[k]).toFixed(1)}% of the variance`
-                    + (axis < 0 && oldest >= 0 ? ` \u00b7 replaces PC${oldest + 1}` : "");
+                const lines = [`PC${k + 1} \u00b7 ${(100 * d.evr[k]).toFixed(1)}% of the variance`,
+                    `tokens at + end:  ${ends[k][0]}`, `tokens at \u2212 end:  ${ends[k][1]}`,
+                    "(the most common among the 10% of points farthest toward each end)"];
+                const pos = logitsOf(k, "posLogits"), neg = logitsOf(k, "negLogits");
+                if (pos || neg) lines.push(`logits toward +:  ${pos}`, `logits toward \u2212:  ${neg}`);
+                lines.push(axis >= 0
+                    ? (state.axes.length > 2 ? "Click to hide it" : "Shown (at least two PCs stay shown)")
+                    : `Click to show it${oldest >= 0 ? ` (replaces PC${oldest + 1})` : ""}`);
+                t.title = lines.join("\n");
             });
         }
 
@@ -374,20 +414,92 @@
             showControls();
             draw();
         });
-        const legend = el("span", "bc-legend", bar);
-        el("span", "bc-num", legend).textContent = "0";
-        const legendBar = el("span", "bc-legend-bar", legend);
-        el("span", "bc-num", legend).textContent = maxAct >= 100 ? maxAct.toFixed(0) : maxAct >= 10 ? maxAct.toFixed(1) : maxAct.toFixed(2);
+        // The activation filter: one bar per activation interval (its height grows with its number of
+        // points, and in "color: activation" it has the interval's colour). Click a bar to show only its
+        // points, drag across bars for a range, click the only shown bar again for all.
+        const filterEl = el("span", "bc-filter", bar);
+        const allChip = el("button", "bc-chip", filterEl);
+        allChip.type = "button";
+        allChip.textContent = "all";
+        allChip.title = "Show all points";
+        allChip.addEventListener("click", () => setFilter(null));
+        const topChip = el("button", "bc-chip", filterEl);
+        topChip.type = "button";
+        topChip.textContent = "top";
+        topChip.title = `Show only the block's ${nTop} strongest activations`;
+        topChip.addEventListener("click", () => setFilter(state.filter === "top" ? null : "top"));
+        el("span", "bc-num", filterEl).textContent = "0";
+        const strip = el("span", "bc-strip", filterEl);
+        const maxBin = Math.max(1, ...binCounts);
+        const binW = Math.max(3, Math.min(8, Math.floor(90 / NB)));
+        const binEls = binCounts.map((c, b) => {
+            const e = el("span", "bc-bin", strip);
+            e.style.width = `${binW}px`;
+            e.style.height = `${c ? 3 + 13 * Math.sqrt(c / maxBin) : 1}px`;
+            e.title = `activation ${fmtAct(b / NB * maxAct)} \u2013 ${fmtAct((b + 1) / NB * maxAct)}: ${c} points`
+                + " (one of the sequences' INTERVAL groups). Click to show only these, drag for a range.";
+            return e;
+        });
+        el("span", "bc-num", filterEl).textContent = fmtAct(maxAct);
+        const actLut = rampLut(TH.ramp);
+        function showFilter() {
+            const f = state.filter;
+            allChip.classList.toggle("bc-on", f === null);
+            topChip.classList.toggle("bc-on", f === "top");
+            binEls.forEach((e, b) => {
+                const on = f === null || (f !== "top" && b >= f.lo && b <= f.hi);
+                e.style.opacity = on ? "1" : "0.25";
+                e.style.background = state.color === "act" ? actLut[Math.round(255 * (b + 0.5) / NB)] : "";
+            });
+        }
+        function setFilter(f) {
+            const same = (a, b) => a === b || (a && b && a !== "top" && b !== "top" && a.lo === b.lo && a.hi === b.hi);
+            if (same(f, state.filter)) return;
+            state.filter = f;
+            for (let i = 0; i < n; i++) {
+                visible[i] = f === null ? 1 : f === "top" ? (flags[i] & FLAG_TOP ? 1 : 0) : (binOf[i] >= f.lo && binOf[i] <= f.hi ? 1 : 0);
+            }
+            showFilter();
+            redraw();
+        }
+        const binAt = e => {
+            const r = strip.getBoundingClientRect();
+            return Math.max(0, Math.min(NB - 1, Math.floor((e.clientX - r.left) / r.width * NB)));
+        };
+        let pick = null;
+        strip.addEventListener("pointerdown", e => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            const j = binAt(e), f = state.filter;
+            pick = {id: e.pointerId, start: j, moved: false, wasOnly: !!f && f !== "top" && f.lo === j && f.hi === j};
+            try { strip.setPointerCapture(e.pointerId); } catch (err) { /* still works inside the strip */ }
+            setFilter({lo: j, hi: j});
+        });
+        strip.addEventListener("pointermove", e => {
+            if (!pick || e.pointerId !== pick.id) return;
+            const j = binAt(e);
+            if (j !== pick.start) pick.moved = true;
+            setFilter({lo: Math.min(pick.start, j), hi: Math.max(pick.start, j)});
+        });
+        const pickEnd = e => {
+            if (!pick || e.pointerId !== pick.id) return;
+            if (!pick.moved && pick.wasOnly) setFilter(null); // the only shown interval, clicked again
+            pick = null;
+        };
+        strip.addEventListener("pointerup", pickEnd);
+        strip.addEventListener("pointercancel", pickEnd);
+
         function showControls() {
-            rotateChip.textContent = "\u21bb rotate";
-            rotateChip.title = state.rotate && is3d() ? "Stop rotating" : "Rotate";
+            rotateChip.textContent = is3d() ? "\u21bb rotate" : "2D view";
+            rotateChip.title = !is3d() ? "Rotation needs three PCs: click a third PC tile above"
+                : state.rotate ? "Stop rotating" : "Rotate";
             rotateChip.classList.toggle("bc-on", state.rotate && is3d());
             rotateChip.disabled = !is3d();
             colorChip.textContent = state.color === "pca" ? "color: pca" : "color: activation";
             colorChip.title = state.color === "pca"
                 ? "color = position: toward each shown PC's axis color on its positive side, the opposite hue on its negative side"
-                : "color = activation strength (light to dark)";
-            legend.style.display = state.color === "act" ? "" : "none";
+                : "color = activation strength (light to dark), as the bars on the right";
+            showFilter();
         }
 
         // ! Canvas
@@ -401,6 +513,14 @@
         canvas.style.height = `${H}px`;
         const g2 = canvas.getContext("2d");
         const tip = el("div", "bc-tip", wrap);
+        const hint = el("div", "bc-hint", wrap);
+        hint.textContent = "2D view: click a third PC tile above to rotate";
+        let hintTimer = 0;
+        function showHint() {
+            hint.classList.add("bc-show");
+            clearTimeout(hintTimer);
+            hintTimer = setTimeout(() => hint.classList.remove("bc-show"), 2500);
+        }
         const info = el("div", "bc-info", panel);
 
         // Display coordinates of the selected PCs (centred), colours and sizes
@@ -425,7 +545,6 @@
             if (state.color === "act") {
                 const lut = rampLut(th.ramp);
                 colors = Array.from(acts, v => lut[Math.round(255 * Math.min(1, Math.max(0, v / (maxAct || 1))))]);
-                legendBar.style.background = `linear-gradient(to right, ${lut.filter((_, i) => i % 32 === 0 || i === 255).join(", ")})`;
             } else {
                 // PCA colour: the axis colours mixed by where the point sits. Along a shown PC's positive
                 // side the hue moves toward that axis's colour, along its negative side toward the opposite
@@ -521,6 +640,7 @@
             let x = 0;
             for (const i of order) {
                 while (x < extras.length && extras[x].z < depth[i]) drawExtra(extras[x++]);
+                if (!visible[i]) continue; // left out by the activation filter
                 g2.globalAlpha = th.pointAlpha;
                 g2.beginPath();
                 g2.arc(sx[i], sy[i], radii[i], 0, 2 * Math.PI);
@@ -575,6 +695,9 @@
             }
             return toks.join("");
         }
+        // The point's coordinates on the shown PCs, measured from the origin as the axes are drawn
+        const coordsHtml = i => state.axes.map((k, a) =>
+            `<span style="color:${TH.axes[a]}">PC${k + 1}</span> ${signed(coords[i * B + k] - (d.origin[k] || 0))}`).join("  ");
         function showSelected(scroll) {
             const i = state.hovered >= 0 ? state.hovered : state.pinned;
             document.querySelectorAll(".token.bc-linked").forEach(t => t.classList.remove("bc-linked"));
@@ -584,7 +707,8 @@
                 const linked = document.querySelectorAll(`.token[data-pt="${i}"]`);
                 linked.forEach(t => t.classList.add("bc-linked"));
                 if (scroll && linked.length) linked[0].scrollIntoView({block: "nearest", inline: "nearest"});
-                info.innerHTML = `<span class="bc-ctx">${context(i)}</span> <span class="bc-num">${acts[i].toFixed(2)}</span>`;
+                info.innerHTML = `<span class="bc-ctx">${context(i)}</span> <span class="bc-num">${acts[i].toFixed(2)}</span>`
+                    + `<span class="bc-coords">${coordsHtml(i)}</span>`;
             }
             redraw(); // drawing never calls back into the linking
         }
@@ -593,6 +717,7 @@
             let best = -1, bestD = 100; // within 10 px
             for (let k = order.length - 1; k >= 0; k--) { // front points first
                 const i = order[k];
+                if (!visible[i]) continue;
                 const dd = (sx[i] - px) ** 2 + (sy[i] - py) ** 2;
                 if (dd < bestD) { best = i; bestD = dd; }
             }
@@ -600,9 +725,10 @@
         }
         function showTip(i, px, py) {
             if (i < 0) { tip.style.display = "none"; return; }
-            tip.innerHTML = `${escapeHtml(tokStr(ctx[i * w + h]))} <span class="bc-num">${acts[i].toFixed(2)}</span>`;
+            tip.innerHTML = `${escapeHtml(tokStr(ctx[i * w + h]))} <span class="bc-num">${acts[i].toFixed(2)}</span>\n`
+                + `<span class="bc-num">${coordsHtml(i)}</span>`;
             tip.style.display = "block";
-            tip.style.left = `${Math.min(px + 12, W - 90)}px`;
+            tip.style.left = `${Math.max(0, Math.min(px + 12, W - tip.offsetWidth - 4))}px`;
             tip.style.top = `${Math.max(py - 26, 0)}px`;
         }
 
@@ -629,6 +755,9 @@
                 state.yaw = drag.yaw + dx * 0.01;
                 state.pitch = Math.max(-1.5, Math.min(1.5, drag.pitch + dy * 0.01));
                 redraw();
+            } else if (drag.moved && !drag.hinted) {
+                drag.hinted = true;
+                showHint(); // a 2D view has nothing to rotate
             }
         }
         function dragEnd(e) {
@@ -666,8 +795,9 @@
         canvas.tabIndex = 0;
         canvas.addEventListener("keydown", e => {
             const k = {ArrowLeft: [-0.12, 0], ArrowRight: [0.12, 0], ArrowUp: [0, -0.12], ArrowDown: [0, 0.12]}[e.key];
-            if (!k || !is3d()) return;
+            if (!k) return;
             e.preventDefault();
+            if (!is3d()) { showHint(); return; }
             if (state.rotate) { state.rotate = false; showControls(); }
             state.yaw += k[0];
             state.pitch = Math.max(-1.5, Math.min(1.5, state.pitch + k[1]));

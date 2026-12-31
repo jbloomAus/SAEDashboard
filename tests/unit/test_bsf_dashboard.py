@@ -401,6 +401,7 @@ def _check_vis_data(
         cloud = fd.block_cloud_data
         assert isinstance(cloud, BlockCloudData)
         assert cloud.block == g and cloud.n_fire == n_fire
+        assert cloud.act_bins == (layout.seq_cfg.n_quantiles or 10)
         rows = _decode(cloud.rows, "<u4").astype(np.int64)
         positions = _decode(cloud.positions, "<u4").astype(np.int64)
         for group in fd.sequence_data.seq_group_data:
