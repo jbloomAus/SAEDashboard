@@ -37,6 +37,17 @@ FEATURE_TABLES_CONFIG_HELP = dict(
     correlated_b_features_table="Whether to show the correlated encoder-B features table.",
 )
 
+BLOCK_CLOUD_CONFIG_HELP = dict(
+    n_points="Size of the uniform random sample of the block's firings shown in the cloud.",
+    n_top="Number of top activations added to the cloud.",
+    include_sequence_tokens="Whether to add every token where the block fires in the dashboard's sequences, \
+so hovering a token highlights its point (costs a short second pass over those prompts).",
+    context_half="Tokens either side of a point shown when hovering it.",
+    coord_dtype="Storage type of the point coordinates, 'float16' or 'float32'.",
+    width="Width of the plot, in pixels.",
+    height="Height of the plot, in pixels.",
+)
+
 
 @dataclass
 class BaseComponentConfig:
@@ -181,6 +192,32 @@ class FeatureTablesConfig(BaseComponentConfig):
         return FEATURE_TABLES_CONFIG_HELP
 
 
+@dataclass
+class BlockCloudConfig(BaseComponentConfig):
+    """The point cloud of a block-sparse featurizer's block (only for BSFs)."""
+
+    n_points: int = 2000
+    n_top: int = 100
+    include_sequence_tokens: bool = True
+    context_half: int = 4
+    coord_dtype: Literal["float16", "float32"] = "float16"
+    width: int = 440
+    height: int = 420
+
+    def data_is_contained_in(self, other: BaseComponentConfig) -> bool:
+        assert isinstance(other, self.__class__)  # for type narrowing
+        return (
+            self.n_points <= other.n_points
+            and self.n_top <= other.n_top
+            and self.context_half <= other.context_half
+            and (other.include_sequence_tokens or not self.include_sequence_tokens)
+        )
+
+    @property
+    def help_dict(self) -> dict[str, str]:
+        return BLOCK_CLOUD_CONFIG_HELP
+
+
 GenericComponentConfig = (
     PromptConfig
     | SequencesConfig
@@ -188,6 +225,7 @@ GenericComponentConfig = (
     | LogitsHistogramConfig
     | LogitsTableConfig
     | FeatureTablesConfig
+    | BlockCloudConfig
 )
 
 

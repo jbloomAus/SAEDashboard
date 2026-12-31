@@ -3,6 +3,7 @@ import random
 import re
 import time
 from collections import defaultdict
+from dataclasses import replace
 from typing import Any, Iterable, List, Optional, Union, cast
 
 import einops
@@ -13,15 +14,19 @@ from rich import print as rprint
 from rich.table import Table
 from sae_lens import SAE, HookedSAETransformer
 from sae_lens.config import DTYPE_MAP as DTYPES
+from sae_lens.util import get_special_token_ids
 from torch import Tensor
 from tqdm.auto import tqdm
 from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
+from sae_dashboard.bsf.blocks import block_latents, is_bsf
+from sae_dashboard.bsf.cloud import attach_block_clouds
 from sae_dashboard.components import (
     ActsHistogramData,
     DecoderWeightsDistribution,
     FeatureTablesData,
     LogitsHistogramData,
+    LogitsTableData,
 )
 from sae_dashboard.data_parsing_fns import (
     get_features_table_data,
@@ -41,7 +46,11 @@ from sae_dashboard.transformer_lens_wrapper import (
     TransformerLensWrapper,
 )
 from sae_dashboard.unembed import get_logit_unembed
-from sae_dashboard.utils_fns import FeatureStatistics, batched_histogram_counts
+from sae_dashboard.utils_fns import (
+    FeatureStatistics,
+    batched_histogram_counts,
+    get_ignore_tokens_mask,
+)
 
 
 class FeatureDataGeneratorFactory:
@@ -146,15 +155,20 @@ class SaeVisRunner:
             PreTrainedTokenizerBase
         ] = None,  # Required for HuggingFace models
     ) -> SaeVisData:
+        bsf = self.setup(encoder, model, tokenizer)
+
         # Apply random seed
         self.set_seeds()
 
         # add extra method to SAE which is not yet provided by SAE Lens.
         # encoder = self.mock_feature_acts_subset_for_now(encoder)
 
-        # Skip fold_W_dec_norm for architectures that don't support this method
-        if encoder.cfg.architecture() in ["temporal"]:
-            print("SaeVisRunner: Skipping fold_W_dec_norm() for temporal SAE.")
+        # Skip fold_W_dec_norm for architectures that don't support this method. BSFs don't need
+        # it: block norms are read from the codes, and the decoder is used as it is.
+        if bsf or encoder.cfg.architecture() in ["temporal"]:
+            print(
+                f"SaeVisRunner: Skipping fold_W_dec_norm() for {encoder.cfg.architecture()} SAE."
+            )
         else:
             encoder.fold_W_dec_norm()
 
@@ -250,10 +264,21 @@ class SaeVisRunner:
 
             # ! Get stats (including quantiles, which will be useful for the prompt-centric visualisation)
             lap("logits")
+            # Mask for tokens to ignore (by ID and by position). It only depends on the tokens, so build it once.
+            ignore_tokens_mask = self.get_ignore_tokens_mask(tokens).to(
+                all_feat_acts.device
+            )
+            # Ignored positions count nowhere, so they are zero in the statistics
+            stats_acts = (
+                all_feat_acts
+                if bool(ignore_tokens_mask.all())
+                else all_feat_acts * ignore_tokens_mask.unsqueeze(-1)
+            )
             feature_stats = FeatureStatistics.create(
-                data=einops.rearrange(all_feat_acts, "b s feats -> feats (b s)"),
+                data=einops.rearrange(stats_acts, "b s feats -> feats (b s)"),
                 batch_size=self.cfg.quantile_feature_batch_size,
             )
+            del stats_acts
 
             # ! Data setup code (defining the main objects we'll eventually return)
             feature_data_dict: dict[int, FeatureData] = {
@@ -277,11 +302,7 @@ class SaeVisRunner:
                 for feature_idx, feature_data in batch_dfa_results.items():
                     all_consolidated_dfa_results[feature_idx].update(feature_data)
 
-            # Mask for tokens to ignore (by ID and by position). It only depends on the tokens, so build it once.
             lap("feature tables")
-            ignore_tokens_mask = self.get_ignore_tokens_mask(tokens).to(
-                all_feat_acts.device
-            )
             n_tokens_total = ignore_tokens_mask.numel()
 
             # Logits histograms, logits tables and activation histograms for the whole feature batch at once.
@@ -298,6 +319,15 @@ class SaeVisRunner:
                 n_bins=layout.act_hist_cfg.n_bins,  # type: ignore
                 n_tokens_total=n_tokens_total,
             )
+
+            if bsf:
+                for hist in logits_histograms:
+                    hist.title = "LOGITS OF THE BLOCK'S<br>MEAN CONTRIBUTION DIRECTION"
+                # A block's mean-direction logits often span under 0.3, where the "5 ticks" step collapses
+                # and the tick list repeats a few values ~1e5 times: that bloats the file and makes every
+                # histogram redraw (one per token hover) take seconds. The deduplicated list draws the same ticks.
+                for hist in [*logits_histograms, *acts_histograms]:
+                    hist.tick_vals = list(dict.fromkeys(hist.tick_vals))
 
             lap("histograms, logits tables")
             for i, feat in enumerate(features):
@@ -349,8 +379,19 @@ class SaeVisRunner:
                 if progress is not None:
                     progress[1].update(1)
 
-            # ! Return the output, as a dict of FeatureData items
             lap("sequences")
+            if bsf:
+                self.attach_block_clouds(
+                    feature_data_dict,
+                    features,
+                    feature_data_generator,
+                    encoder,
+                    tokens,
+                    W_U,
+                )
+                lap("block clouds")
+
+            # ! Return the output, as a dict of FeatureData items
             new_feature_data = SaeVisData(
                 cfg=self.cfg,
                 feature_data_dict=feature_data_dict,
@@ -385,25 +426,122 @@ class SaeVisRunner:
 
         return sae_vis_data
 
+    def setup(
+        self,
+        encoder: SAE,  # type: ignore
+        model: Any,
+        tokenizer: Optional[PreTrainedTokenizerBase] = None,
+    ) -> bool:
+        """
+        Resolves the config for this encoder, on a copy so the caller's config is unchanged:
+
+        - the ignored tokens are the caller's `ignore_tokens` plus the special tokens named by the
+          SAE's `exclude_special_tokens` metadata (see `ignore_token_ids`);
+        - block-sparse featurizers (BSFs) are shown with one feature per block, whose activation
+          is the norm of the block's code, plus a 3D point cloud panel per block, which is added
+          to the feature-centric layout.
+
+        Returns whether ``encoder`` is a BSF.
+        """
+        bsf = is_bsf(encoder)
+        layout = self.cfg.feature_centric_layout
+        if bsf:
+            layout = layout.with_block_cloud()
+        elif layout.block_cloud_cfg is not None:
+            raise ValueError("The block cloud panel is only available for BSFs")
+        self.cfg = replace(
+            self.cfg,
+            feature_centric_layout=layout,
+            ignore_tokens=self.ignore_token_ids(encoder, model, tokenizer),
+        )
+        return bsf
+
+    def ignore_token_ids(
+        self,
+        encoder: SAE,  # type: ignore
+        model: Any,
+        tokenizer: Optional[PreTrainedTokenizerBase] = None,
+    ) -> set[int]:
+        """
+        The token ids to ignore: `cfg.ignore_tokens`, plus those named by the SAE's
+        `exclude_special_tokens` metadata (as in SAELens training). True means the tokenizer's
+        structural special tokens (BOS, EOS, PAD, ...), a list means those ids, and False or
+        None adds nothing.
+        """
+        ids = {int(t) for t in self.cfg.ignore_tokens if t is not None}
+        metadata = getattr(encoder.cfg, "metadata", None)
+        exclude = getattr(metadata, "exclude_special_tokens", None)
+        if exclude is True:
+            tok = (
+                tokenizer
+                if tokenizer is not None
+                else getattr(model, "tokenizer", None)
+            )
+            if tok is None:
+                raise ValueError(
+                    "The SAE's metadata sets exclude_special_tokens, which needs the tokenizer"
+                )
+            ids |= {int(t) for t in get_special_token_ids(tok)}
+        elif isinstance(exclude, (list, tuple)):
+            ids |= {int(t) for t in exclude}
+        return ids
+
+    def attach_block_clouds(
+        self,
+        feature_data_dict: dict[int, FeatureData],
+        features: list[int],
+        feature_data_generator: FeatureDataGenerator,
+        encoder: SAE,  # type: ignore
+        tokens: Tensor,
+        W_U: Tensor,
+    ) -> None:
+        """Adds the block point clouds of a batch of BSF blocks to their feature data."""
+        layout = self.cfg.feature_centric_layout
+        block_stats = feature_data_generator.block_stats
+        block_encoder = feature_data_generator.block_encoder
+        if layout.block_cloud_cfg is None:
+            return
+        assert block_stats is not None and block_encoder is not None
+        table_cfg, hist_cfg = layout.logits_table_cfg, layout.logits_hist_cfg
+
+        def pc_logits(
+            axes: Tensor,
+        ) -> tuple[list[LogitsTableData], list[LogitsHistogramData]]:
+            # The logits of each principal axis, as for the mean direction in the main panels
+            assert table_cfg is not None and hist_cfg is not None
+            resid = feature_data_generator._resid_dir(axes)
+            logits = einops.einsum(
+                resid.to(device=W_U.device, dtype=W_U.dtype),
+                W_U,
+                "axes d_model, d_model d_vocab -> axes d_vocab",
+            ).to(self.device)
+            hists = self.get_logits_histograms(logits, hist_cfg.n_bins)
+            for hist in hists:  # as for the mean direction's histogram
+                hist.tick_vals = list(dict.fromkeys(hist.tick_vals))
+            return get_logits_table_data_batch(logits, n_rows=table_cfg.n_rows), hists
+
+        attach_block_clouds(
+            feature_data_dict,
+            blocks=features,
+            stats=block_stats.results(),
+            sae=encoder,
+            encoder=block_encoder,
+            forward=feature_data_generator.primary_acts,
+            tokens=tokens,
+            cfg=layout.block_cloud_cfg,
+            seq_cfg=layout.seq_cfg,
+            show_first_token=self.cfg.show_first_token,
+            minibatch_size=self.cfg.minibatch_size_tokens,
+            pc_logits=(
+                pc_logits if table_cfg is not None and hist_cfg is not None else None
+            ),
+        )
+
     def get_ignore_tokens_mask(self, tokens: Tensor) -> Tensor:
         """True where a token position counts (not an ignored token ID or position)."""
-        ignore_tokens_mask = torch.ones_like(tokens, dtype=torch.bool)
-        if self.cfg.ignore_tokens:
-            valid_ignore_tokens = [t for t in self.cfg.ignore_tokens if t is not None]
-            if valid_ignore_tokens:
-                ignore_tokens_mask &= ~torch.isin(
-                    tokens,
-                    torch.tensor(
-                        valid_ignore_tokens,
-                        dtype=tokens.dtype,
-                        device=tokens.device,
-                    ),
-                )
-        if self.cfg.ignore_positions:
-            ignore_positions_mask = torch.ones_like(tokens, dtype=torch.bool)
-            ignore_positions_mask[:, self.cfg.ignore_positions] = False
-            ignore_tokens_mask &= ignore_positions_mask
-        return ignore_tokens_mask
+        return get_ignore_tokens_mask(
+            tokens, self.cfg.ignore_tokens, self.cfg.ignore_positions
+        )
 
     @staticmethod
     def _feature_chunk_size(n_per_feature: int) -> int:
@@ -494,6 +632,8 @@ class SaeVisRunner:
         self, features: Iterable[int] | None, encoder_wrapper: SAE  # type: ignore
     ) -> list[int]:
         if features is None:
+            if is_bsf(encoder_wrapper):
+                return list(range(block_latents(encoder_wrapper).shape[0]))  # type: ignore[arg-type]
             return list(range(encoder_wrapper.cfg.d_sae))
         else:
             return list(features)

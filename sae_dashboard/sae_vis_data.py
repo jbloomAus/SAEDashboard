@@ -54,6 +54,7 @@ class SaeVisConfig:
     # On the GPU these are much faster, but float32 sums in a different order can move the last digit of a
     # rounded correlation, so the output is not byte-identical to a CPU run.
     corrcoef_device: str | None = None
+
     # GiB of GPU memory for keeping the model activations (normally cached on disk) on the GPU between feature
     # batches. Needs cache_dir. Minibatches that fit are kept on the GPU instead of being written to disk; the
     # rest use the disk cache. 0 disables it.

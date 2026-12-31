@@ -1388,3 +1388,23 @@ def decode_byte_level_token(token: str) -> str:
     text = raw.decode("utf-8", errors="replace")
     # Postgres text cannot hold NUL, and Neuronpedia stores these strings there.
     return token if "\x00" in text else text
+
+
+def get_ignore_tokens_mask(
+    tokens: Tensor,
+    ignore_tokens: Iterable[int | None] | None,
+    ignore_positions: list[int] | None,
+) -> Tensor:
+    """True where a token position counts (not an ignored token ID or position)."""
+    mask = torch.ones_like(tokens, dtype=torch.bool)
+    valid_ignore_tokens = [t for t in (ignore_tokens or []) if t is not None]
+    if valid_ignore_tokens:
+        mask &= ~torch.isin(
+            tokens,
+            torch.tensor(valid_ignore_tokens, dtype=tokens.dtype, device=tokens.device),
+        )
+    if ignore_positions:
+        positions_mask = torch.ones_like(tokens, dtype=torch.bool)
+        positions_mask[:, ignore_positions] = False
+        mask &= positions_mask
+    return mask

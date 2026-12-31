@@ -1,3 +1,4 @@
+import base64
 import json
 from typing import Any, Dict, List, Optional, Union
 
@@ -178,6 +179,9 @@ class NeuronpediaConverter:
             NeuronpediaConverter._process_feature_decoder_weight_dist(
                 feature_output, feature_data
             )
+            NeuronpediaConverter._process_block_cloud(
+                feature_output, feature_data, model, vocab_dict, vocab_max_index
+            )
 
             feature_output.n_prompts_total = np_cfg.n_prompts_total
             feature_output.n_tokens_in_prompt = np_cfg.n_tokens_in_prompt
@@ -301,6 +305,89 @@ class NeuronpediaConverter:
             )
 
     @staticmethod
+    def _process_block_cloud(
+        feature_output: NeuronpediaDashboardFeature,
+        feature_data: FeatureData,
+        model: Optional[ModelType],
+        vocab_dict: Dict[int, str],
+        vocab_max_index: Optional[int] = None,
+    ) -> None:
+        """
+        For a block of a block-sparse featurizer (BSF): its point cloud, principal axes and their
+        logits, in a form that needs neither the model nor the SAE to draw (see
+        ``BlockCloudData`` for the fields). Arrays stay base64-encoded little-endian bytes; the
+        context token ids become indices into ``context_strs``, the block's own vocabulary (-1
+        outside the prompt). Each principal axis's logits use the feature's own field names.
+        Each activation's ``point_ids`` links its tokens to the points.
+        """
+        cloud = feature_data.block_cloud_data
+        if cloud is None:
+            return
+        if vocab_max_index is None:
+            vocab_max_index = FeatureProcessor.vocab_max_index(model, vocab_dict)
+
+        ids = (
+            np.frombuffer(base64.b64decode(cloud.context), dtype="<i4")
+            if cloud.context
+            else np.zeros(0, dtype="<i4")
+        )
+        uniq, inv = np.unique(ids, return_inverse=True)
+        valid = uniq >= 0
+        context_strs = FeatureProcessor.ensure_list(
+            FeatureProcessor.to_str_tokens_safe(
+                model, vocab_dict, uniq[valid].tolist(), vocab_max_index
+            )
+        )
+        index = np.full(len(uniq), -1, dtype="<i4")
+        index[valid] = np.arange(int(valid.sum()), dtype="<i4")
+        context = index[inv].astype("<i4")
+
+        pc_logits = []
+        for table, hist in zip(cloud.pc_logits_tables, cloud.pc_logits_histograms):
+            pc_logits.append(
+                {
+                    "pos_str": FeatureProcessor.ensure_list(
+                        FeatureProcessor.to_str_tokens_safe(
+                            model, vocab_dict, table.top_token_ids, vocab_max_index
+                        )
+                    ),
+                    "pos_values": FeatureProcessor.round_list(table.top_logits),
+                    "neg_str": FeatureProcessor.ensure_list(
+                        FeatureProcessor.to_str_tokens_safe(
+                            model, vocab_dict, table.bottom_token_ids, vocab_max_index
+                        )
+                    ),
+                    "neg_values": FeatureProcessor.round_list(table.bottom_logits),
+                    "logits_hist_data_bar_heights": FeatureProcessor.round_list(
+                        hist.bar_heights
+                    ),
+                    "logits_hist_data_bar_values": FeatureProcessor.round_list(
+                        hist.bar_values
+                    ),
+                }
+            )
+
+        feature_output.block_cloud = {
+            "block_size": cloud.block_size,
+            "latent_indices": cloud.latent_indices,
+            "n_points": cloud.n_points,
+            "n_fire": cloud.n_fire,
+            "coords": cloud.coords,
+            "coords_dtype": cloud.coords_dtype,
+            "acts": cloud.acts,
+            "flags": cloud.flags,
+            "rows": cloud.rows,
+            "positions": cloud.positions,
+            "context": base64.b64encode(context.tobytes()).decode(),
+            "context_half": cloud.context_half,
+            "context_strs": context_strs,
+            "explained_variance_ratio": cloud.explained_variance_ratio,
+            "origin": cloud.origin,
+            "code_to_coords": cloud.code_to_coords,
+            "pc_logits": pc_logits,
+        }
+
+    @staticmethod
     def _process_feature_activations(
         feature_output: NeuronpediaDashboardFeature,
         feature_data: FeatureData,
@@ -417,6 +504,10 @@ class NeuronpediaConverter:
         activation.qualifying_token_index = (
             sequence.qualifying_token_index - sequence.window_start
         )
+        if feature_data.block_cloud_data is not None:
+            activation.point_ids = list(sequence.point_ids) or [-1] * len(
+                sequence.token_ids
+            )
 
         return activation
 

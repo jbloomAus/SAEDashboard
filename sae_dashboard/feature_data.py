@@ -3,6 +3,7 @@ from typing import Any, Callable, List, Literal, Optional
 
 from sae_dashboard.components import (
     ActsHistogramData,
+    BlockCloudData,
     DecoderWeightsDistribution,
     FeatureTablesData,
     GenericData,
@@ -13,6 +14,7 @@ from sae_dashboard.components import (
 )
 from sae_dashboard.components_config import (
     ActsHistogramConfig,
+    BlockCloudConfig,
     FeatureTablesConfig,
     GenericComponentConfig,
     LogitsHistogramConfig,
@@ -70,6 +72,8 @@ class FeatureData:
     prompt_data: SequenceData = field(default_factory=lambda: SequenceData())
     dfa_data: Optional[dict[int, dict[str, Any]]] = None
     decoder_weights_data: Optional[DecoderWeightsDistribution] = None
+    # Only for block-sparse featurizers (BSFs), where each feature is a block
+    block_cloud_data: Optional[BlockCloudData] = None
 
     def __post_init__(self):
         if self.dfa_data is None:
@@ -87,6 +91,7 @@ class FeatureData:
             LogitsHistogramConfig.__name__: self.logits_histogram_data,
             SequencesConfig.__name__: self.sequence_data,
             PromptConfig.__name__: self.prompt_data,
+            BlockCloudConfig.__name__: self.block_cloud_data or BlockCloudData(),
             # Add DFA config here if we create a specific config for it
         }
         config_class_name = config.__class__.__name__

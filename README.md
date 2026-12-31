@@ -17,6 +17,7 @@ This codebase was originally designed to replicate Anthropic's sparse autoencode
 - Faster large runs: per-feature stats are computed for whole feature batches, with opt-in `--activation-cache-gpu-gb` (keep model activations on the GPU between feature batches) and `--corrcoef-device` (correlations on the GPU)
 - Vector and neuron dashboards: `sae_dashboard.neuronpedia.neuronpedia_vector_runner` for steering/probe vectors at any hook point, and `sae_dashboard.neuronpedia.neuronpedia_neuron_runner` for model neurons by index
 - Looped transformers (e.g. Inkling 2 Mini) and MoE expert-neuron dashboards; see [docs/inkling2-mini.md](docs/inkling2-mini.md)
+- Block-sparse featurizers (BSFs): one feature per block, plus a 3D point cloud per block linked to the tokens it fires on; see [Block-Sparse Featurizers (BSFs)](#block-sparse-featurizers-bsfs)
 
 ## Installation
 
@@ -184,6 +185,34 @@ config = NeuronpediaRunnerConfig(
 
 See `scripts/generate_transcoder_dashboards_test.py` for a full example.
 
+## Block-Sparse Featurizers (BSFs)
+
+A BSF (SAELens 6.61+) is an SAE whose latents are grouped into blocks. `SaeVisRunner` shows a BSF like any other SAE, with one feature per block: a block's activation on a token is its firing magnitude (the L2 norm of the block's code), and every standard panel (feature selector, tables, activation histogram, logits, top activations and quantile sequences) uses it. Panels that need a single direction (neuron alignment, logits) use the block's mean decoder contribution over its firings. A row of chips above the logits panels switches them to one of the block's principal axes instead (the same PCs as the point cloud below): for a PC, the two tables list the tokens pushed up toward its negative and positive ends, where positive is the side of the axis's label in the cloud.
+
+For BSFs the layout gets one more panel, the block point cloud: a 3D view of the block's decoder contributions on a uniform sample of the tokens it fires on, its exact top activations and every token where it fires in the sequences shown. It opens on the top three principal components and rotates slowly until you drag it. A row of tiles, one per principal component with its share of variance and a histogram of the points along it, picks the PCs shown (click to toggle, up to three; two give a 2D view). Points are coloured by activation, on an orange ramp like the sequences' highlights, or by position (a point's colour moves toward a shown PC's axis colour on its positive side and toward the opposite hue on its negative side, more strongly farther from the origin). A row of bars on the right filters the points by activation: one bar per activation interval of the sequences' INTERVAL groups, sized by its number of points. Click bars to choose which intervals show (the first click shows only its interval, later clicks add or remove one, and a drag across bars adds or removes several; with none chosen, all points show), or show only the top activations. Hovering a PC tile lists the tokens at each end of that PC and the logits each end pushes up, and hovering a point shows its coordinates on the shown PCs. In a 2D view (two PCs) a drag, the arrow keys and auto-rotate turn the plane about the origin. The translucent points, the axis lines and their labels are drawn far to near, so nearer points cover what lies behind them. The view is centred on the block's origin, where a zero code lands, with axis lines through it along the shown PCs. Hovering a token in the sequences highlights its point, and hovering or clicking a point shows its token in context and highlights it in the sequences. The cloud is drawn on a plain canvas, with no plotting library. Each column of a BSF dashboard is as tall as its content (the layout's `height` does not cap it), so no panel scrolls. The cloud's arrays are stored as base64 typed arrays (float16 coordinates by default), not JSON lists of floats.
+
+```python
+from sae_dashboard.components_config import BlockCloudConfig
+from sae_dashboard.data_writing_fns import save_feature_centric_vis
+from sae_dashboard.sae_vis_data import SaeVisConfig
+from sae_dashboard.sae_vis_runner import SaeVisRunner
+
+cfg = SaeVisConfig(
+    hook_point=bsf.cfg.metadata.hook_name,
+    features=[404, 17, 9000],  # block ids (default: all blocks)
+)
+# Optional: the block cloud is added to the layout automatically for BSFs, with these defaults
+cfg.feature_centric_layout = cfg.feature_centric_layout.with_block_cloud(
+    BlockCloudConfig(n_points=2000, n_top=100, context_half=4, coord_dtype="float16")
+)
+data = SaeVisRunner(cfg).run(encoder=bsf, model=model, tokens=tokens)
+save_feature_centric_vis(sae_vis_data=data, filename="bsf_dashboard.html")
+```
+
+`n_points` sets the size of each block's uniform sample and `n_top` how many top activations are added; more points make a bigger file (about 100 bytes per point). The prompt-centric view and DFA don't support BSFs.
+
+The Neuronpedia runner exports a BSF with one feature per block, as above: its feature and activation files keep the schema Neuronpedia imports today. Each block's point cloud, principal axes and their logits go to separate `block_clouds/<batch>.jsonl.gz` files, one row per block (see `BlockCloud` in `sae_dashboard/neuronpedia/neuronpedia_export.py`), with the ids of the block's activation rows and the point of each of their tokens, so a viewer can link the two. Each row also carries the block's latent indices and the map from a block code to the cloud's coordinates, so tokens from new text can be placed in the same cloud.
+
 ## Configuration Options
 
 SAEDashboard offers a wide range of configuration options for both SaeVisRunner and NeuronpediaRunner. Key options include:
@@ -194,6 +223,7 @@ SAEDashboard offers a wide range of configuration options for both SaeVisRunner 
 - `minibatch_size_tokens`: Number of tokens to process in each forward pass
 - `device`: Computation device (e.g., "cuda", "cpu")
 - `dtype`: Data type for computations
+- `ignore_tokens`: Token ids to leave out everywhere (activation lists, histograms, correlation tables and statistics). The dashboard also skips the tokens named by the SAE's `exclude_special_tokens` metadata, as SAELens training does.
 - `sparsity_threshold`: Threshold for feature sparsity (Neuronpedia runner)
 - `n_prompts_total`: Total number of prompts to analyze
 - `use_wandb`: Enable logging with Weights & Biases

@@ -47,6 +47,7 @@ class NeuronpediaDashboardActivation:
         dfa_values: Optional[List[float]] = None,
         dfa_maxValue: Optional[float] = None,
         dfa_targetIndex: Optional[int] = None,
+        point_ids: Optional[List[int]] = None,
     ):
         self.bin_min = bin_min
         self.bin_max = bin_max
@@ -57,6 +58,8 @@ class NeuronpediaDashboardActivation:
         self.dfa_values = dfa_values
         self.dfa_maxValue = dfa_maxValue
         self.dfa_targetIndex = dfa_targetIndex
+        # BSFs only: the block cloud point of each token (-1 for none), see `block_cloud`
+        self.point_ids = point_ids
 
     def __eq__(self, other: Any):
         if equalish(self.bin_min, other.bin_min) is False:
@@ -79,7 +82,7 @@ class NeuronpediaDashboardActivation:
         return True
 
     def to_dict(self):
-        res = {
+        res: dict[str, Any] = {
             "bin_min": self.bin_min,
             "bin_max": self.bin_max,
             "bin_contains": self.bin_contains,
@@ -93,6 +96,8 @@ class NeuronpediaDashboardActivation:
             res["dfa_maxValue"] = self.dfa_maxValue
         if self.dfa_targetIndex is not None:
             res["dfa_targetIndex"] = self.dfa_targetIndex
+        if self.point_ids is not None:
+            res["point_ids"] = self.point_ids
 
         return res
 
@@ -126,6 +131,7 @@ class NeuronpediaDashboardFeature:
         activations: list[dict[str, Any]] = [],
         decoder_weights_dist: list[float] = [],
         vector: list[float] = [],
+        block_cloud: Optional[dict[str, Any]] = None,
     ):
         self.feature_index = feature_index
         self.neuron_alignment_indices = neuron_alignment_indices
@@ -152,6 +158,9 @@ class NeuronpediaDashboardFeature:
         self.activations: list[NeuronpediaDashboardActivation] = []
         self.decoder_weights_dist = decoder_weights_dist
         self.vector = vector
+        # BSFs only: the block's point cloud, principal axes and their logits (see
+        # `NeuronpediaConverter._process_block_cloud`)
+        self.block_cloud = block_cloud
         for activation in activations:
             self.activations.append(NeuronpediaDashboardActivation(**activation))
 
@@ -260,7 +269,7 @@ class NeuronpediaDashboardFeature:
         return True
 
     def to_dict(self):
-        return {
+        res: dict[str, Any] = {
             "feature_index": self.feature_index,
             "neuron_alignment_indices": self.neuron_alignment_indices,
             "neuron_alignment_values": self.neuron_alignment_values,
@@ -287,6 +296,9 @@ class NeuronpediaDashboardFeature:
             "activations": [activation.to_dict() for activation in self.activations],
             "vector": self.vector,
         }
+        if self.block_cloud is not None:
+            res["block_cloud"] = self.block_cloud
+        return res
 
 
 # TODO: just add the NPRunnerConfig instead

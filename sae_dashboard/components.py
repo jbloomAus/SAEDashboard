@@ -1,3 +1,4 @@
+import base64
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,6 +9,7 @@ from dataclasses_json import dataclass_json
 
 from sae_dashboard.components_config import (
     ActsHistogramConfig,
+    BlockCloudConfig,
     FeatureTablesConfig,
     LogitsHistogramConfig,
     LogitsTableConfig,
@@ -328,6 +330,8 @@ class SequenceData:
     qualifying_token_index: int = 0
     # Prompt position of token_ids[0]: 1 when the prompt's first token was dropped as a BOS.
     window_start: int = 1
+    # For BSFs: the index of each token's point in the block point cloud (-1 if it has none).
+    point_ids: list[int] = field(default_factory=list)
     token_ids: list[int] = field(default_factory=list)
     feat_acts: list[float] = field(default_factory=list)
     loss_contribution: list[float] = field(default_factory=list)
@@ -443,7 +447,8 @@ class SequenceData:
 
         # EXPERIMENT: let's just hardcode everything except feature acts to be 0's for now.
         # Prompt-centric data is computed from the prompt itself, so we keep it.
-        if not isinstance(cfg, PromptConfig):
+        logits_computed = isinstance(cfg, PromptConfig)
+        if not logits_computed:
             loss_contribution = [0.0 for _ in range(self.seq_len)]
             pos_ids = [[] for _ in range(self.seq_len)]
             neg_ids = [[] for _ in range(self.seq_len)]
@@ -555,6 +560,11 @@ class SequenceData:
                     tok=unprocess_str_tok(toks[i]),
                     tokID=self.token_ids[i],
                     tokenLogit=round(self.token_logits[i], PRECISION),
+                    **(
+                        {"pt": self.point_ids[i]}
+                        if self.point_ids and self.point_ids[i] >= 0
+                        else {}
+                    ),
                     **kwargs_bold,
                     **kwargs_this_token_active,
                     **kwargs_prev_token_active,
@@ -578,6 +588,10 @@ class SequenceData:
             js_seq_group_data["idSuffix"] = id_suffix
             if title is not None:
                 js_seq_group_data["title"] = title
+            # The per-token logit effects and loss contributions were not computed (see above):
+            # the tooltips leave them out, rather than showing them as zero / inactive
+            if not logits_computed:
+                js_seq_group_data["noLogits"] = True
 
         return HTML(
             html_data={column: html_str},
@@ -778,6 +792,137 @@ class SequenceMultiGroupData:
         return html_obj
 
 
+@dataclass_json
+@dataclass
+class BlockCloudData:
+    """
+    The point cloud of one block of a block-sparse featurizer (BSF), built by
+    ``sae_dashboard.bsf.cloud.attach_block_clouds``. Each point is a token the block fires on,
+    placed at the block's decoder contribution there, in principal-axis coordinates of the
+    block's decoder span (all ``block_size`` of them, so any principal axes can be plotted).
+
+    Arrays are stored as base64-encoded little-endian bytes, which is much smaller than JSON
+    lists of floats:
+        coords:     (n_points, block_size), float16 or float32 (``coords_dtype`` "f2" or "f4")
+        acts:       (n_points,) float32, the block's activation at each point
+        flags:      (n_points,) uint8, 1 = top activation, 2 = uniform sample, 4 = in the
+                    sequences, 8 = a bold token in the sequences
+        rows:       (n_points,) uint32, prompt index
+        positions:  (n_points,) uint32, position in the prompt
+        context:    (n_points, 2 * context_half + 1) int32 token ids around each point, -1
+                    outside the prompt
+
+    ``pc_logits_tables`` and ``pc_logits_histograms`` hold the logits of each principal axis (one
+    entry per axis, its sign as in ``coords``), which the logits panels can show in place of the
+    block's mean direction.
+
+    ``act_bins`` is the number of equal-width activation intervals (from 0 to the block's max
+    activation) of the activation filter, the sequences' ``n_quantiles``, so that each interval is
+    one of their INTERVAL groups.
+
+    ``latent_indices`` are the BSF latents that make up the block, and ``code_to_coords`` maps
+    the block's code ``z`` (its ``block_size`` latent activations, in that order) to the cloud:
+    ``coords = z @ code_to_coords.T + origin``. Neither is needed to draw the dashboard; they
+    let other viewers (e.g. a Neuronpedia export) place new tokens in the same cloud.
+    """
+
+    block: int = 0
+    block_size: int = 0
+    n_points: int = 0
+    n_fire: int = 0
+    coords: str = ""
+    coords_dtype: str = "f2"
+    acts: str = ""
+    flags: str = ""
+    rows: str = ""
+    positions: str = ""
+    context: str = ""
+    context_half: int = 0
+    act_bins: int = 10
+    explained_variance_ratio: list[float] = field(default_factory=list)
+    origin: list[float] = field(default_factory=list)
+    latent_indices: list[int] = field(default_factory=list)
+    code_to_coords: list[list[float]] = field(default_factory=list)
+    pc_logits_tables: list[LogitsTableData] = field(default_factory=list)
+    pc_logits_histograms: list[LogitsHistogramData] = field(default_factory=list)
+
+    def _get_html_data(
+        self,
+        cfg: BlockCloudConfig,
+        decode_fn: Callable[[int | list[int]], str | list[str]],
+        id_suffix: str,
+        column: int | tuple[int, int],
+        component_specific_kwargs: dict[str, Any] = {},
+    ) -> HTML:
+        """Converts data -> HTML object, for the block point cloud."""
+        html_str = (
+            Path(__file__).parent / "html" / "block_cloud_template.html"
+        ).read_text()
+        html_str = html_str.replace("BLOCK_CLOUD_ID", f"block-cloud-{id_suffix}")
+
+        # Token strings for the hover contexts: a small per-block vocabulary plus indices
+        width = 2 * self.context_half + 1
+        ids = (
+            np.frombuffer(base64.b64decode(self.context), dtype="<i4")
+            if self.context
+            else np.zeros(0, dtype=np.int32)
+        )
+        uniq, inv = np.unique(ids, return_inverse=True)
+        valid = uniq >= 0
+        strs = (
+            [
+                unprocess_str_tok(t)
+                for t in to_str_tokens(decode_fn, uniq[valid].tolist())
+            ]
+            if valid.any()
+            else []
+        )
+        index = np.full(len(uniq), -1, dtype=np.int32)
+        index[valid] = np.arange(int(valid.sum()), dtype=np.int32)
+        ctx = index[inv].astype("<i4")
+
+        data: dict[str, Any] = {
+            "block": self.block,
+            "blockSize": self.block_size,
+            "n": self.n_points,
+            "nFire": self.n_fire,
+            "coords": self.coords,
+            "coordsDtype": self.coords_dtype,
+            "acts": self.acts,
+            "flags": self.flags,
+            "rows": self.rows,
+            "positions": self.positions,
+            "ctx": base64.b64encode(ctx.tobytes()).decode(),
+            "ctxWidth": width,
+            "strs": strs,
+            "evr": [round(v, 6) for v in self.explained_variance_ratio],
+            "origin": [round(v, 6) for v in self.origin],
+            "actBins": self.act_bins,
+            "width": cfg.width,
+            "height": cfg.height,
+        }
+        if self.pc_logits_tables:
+            # In the same form as the standard logits table and histogram data
+            data["pcLogits"] = [
+                {
+                    **table._get_html_data(
+                        LogitsTableConfig(n_rows=len(table.top_logits)),
+                        decode_fn,
+                        id_suffix,
+                        column,
+                    ).js_data["logitsTableData"][id_suffix],
+                    "hist": hist._get_html_data(
+                        LogitsHistogramConfig(), decode_fn, id_suffix, column
+                    ).js_data["logitsHistogramData"][id_suffix],
+                }
+                for table, hist in zip(self.pc_logits_tables, self.pc_logits_histograms)
+            ]
+        return HTML(
+            html_data={column: html_str},
+            js_data={"blockCloudData": {id_suffix: data}},
+        )
+
+
 GenericData = (
     FeatureTablesData
     | ActsHistogramData
@@ -785,4 +930,5 @@ GenericData = (
     | LogitsHistogramData
     | SequenceMultiGroupData
     | SequenceData
+    | BlockCloudData
 )

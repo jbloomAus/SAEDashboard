@@ -3337,7 +3337,7 @@ requires-dist = [
     { name = "pyarrow", specifier = ">=15.0.0" },
     { name = "pyyaml", marker = "extra == 'neuronpedia'", specifier = ">=6" },
     { name = "rich", specifier = ">=13.7.1,<14" },
-    { name = "sae-lens", specifier = ">=6.57.1,<7" },
+    { name = "sae-lens", specifier = ">=6.61.0,<7" },
     { name = "safetensors", specifier = ">=0.4.3,<1.0.0" },
     { name = "torch", specifier = ">=2.7.1,<3.0.0" },
     { name = "transformer-lens", specifier = ">=3.9.0,<4.0.0" },
@@ -3365,7 +3365,7 @@ dev = [
 
 [[package]]
 name = "sae-lens"
-version = "6.57.2"
+version = "6.61.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "babe" },
@@ -3382,9 +3382,9 @@ dependencies = [
     { name = "transformers" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c9/38/602b15de2ea6fbe5510ee83c67ba79a8703cccd4418f2e8d342c703357bf/sae_lens-6.57.2.tar.gz", hash = "sha256:d5e19c41054d942fbda0a42818ce8868211825f7a9827cc41523434de508801e", size = 298994, upload-time = "2026-12-17T01:41:37.983Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a3/dc/44e64784edb6f1d875b6d5085bcf6c6f64e53d8d0fdc45b85ac4c967a551/sae_lens-6.61.4.tar.gz", hash = "sha256:df48102837c69a01578a774962ddfd22c4c43c8ed8bb7c104309b90e9302eff3", size = 313728, upload-time = "2026-12-28T17:35:32.531Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e9/6f/b347961413c89d468ec19cdf99bde4657159a974709bd15b478a3a9742cc/sae_lens-6.57.2-py3-none-any.whl", hash = "sha256:645c08d51a3ed45917a84e2d2a2dec1f16cfdb275ac52894a431b99afbf888dd", size = 330244, upload-time = "2026-12-17T01:41:36.379Z" },
+    { url = "https://files.pythonhosted.org/packages/f5/fb/9a0f930aea1c199efa47348bf8f481baeab77ec0b066fe40372056444673/sae_lens-6.61.4-py3-none-any.whl", hash = "sha256:aecfdbc3259196abad528b37f41908118f65d02c3e285735fe37650f1b267443", size = 350963, upload-time = "2026-12-28T17:35:30.803Z" },
 ]
 
 [[package]]
