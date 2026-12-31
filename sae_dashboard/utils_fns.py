@@ -695,12 +695,17 @@ class FeatureStatistics:
             raise ValueError(
                 "Error: can't merge two FeatureStatistics objects with different ranges."
             )
+        if not self.quantiles:
+            self.quantiles = list(other.quantiles)
+        elif other.quantiles and self.quantiles != other.quantiles:
+            raise ValueError(
+                "Error: can't merge two FeatureStatistics objects with different quantiles."
+            )
 
         self.max.extend(other.max)
         self.frac_nonzero.extend(other.frac_nonzero)
         self.skew.extend(other.skew)
         self.kurtosis.extend(other.kurtosis)
-        self.quantiles.extend(other.quantiles)
         self.quantile_data.extend(other.quantile_data)
 
     def get_quantile(
