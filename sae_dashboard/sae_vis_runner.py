@@ -533,9 +533,7 @@ class SaeVisRunner:
             show_first_token=self.cfg.show_first_token,
             minibatch_size=self.cfg.minibatch_size_tokens,
             pc_logits=(
-                pc_logits
-                if table_cfg is not None and hist_cfg is not None
-                else None
+                pc_logits if table_cfg is not None and hist_cfg is not None else None
             ),
         )
 

@@ -26,7 +26,11 @@ from sae_dashboard.bsf.cloud import (
     mean_directions,
     sequence_token_positions,
 )
-from sae_dashboard.components import BlockCloudData
+from sae_dashboard.components import (
+    BlockCloudData,
+    LogitsHistogramData,
+    LogitsTableData,
+)
 from sae_dashboard.components_config import BlockCloudConfig, SequencesConfig
 from sae_dashboard.data_parsing_fns import get_prompt_data
 from sae_dashboard.data_writing_fns import save_feature_centric_vis
@@ -436,6 +440,50 @@ def _check_vis_data(
         assert (((flags & FLAG_BOLD) == 0) | ((flags & FLAG_SHOWN) > 0)).all()
         if n:
             assert math.isclose(sum(cloud.explained_variance_ratio), 1.0, rel_tol=1e-4)
+    _check_pc_logits(vis, model, contrib, blocks)
+
+
+def _check_pc_logits(
+    vis: SaeVisData,
+    model: HookedTransformer,
+    contrib: torch.Tensor,
+    blocks: list[int],
+) -> None:
+    """
+    The logits of each principal axis. A point's contribution is linear in its coordinates
+    (relative to the origin), so the axes in model space are recovered from the points by least
+    squares, then multiplied by the same unembedding as the mean direction. This also checks the
+    sign convention: the positive table is the + end of the axis as the cloud draws it.
+    """
+    W_U = get_logit_unembed(model).detach().double().cpu()
+    n_checked = 0
+    for g in blocks:
+        cloud = vis.feature_data_dict[g].block_cloud_data
+        assert isinstance(cloud, BlockCloudData)
+        if cloud.n_points < 4 * BLOCK_SIZE:
+            continue
+        assert (
+            len(cloud.pc_logits_tables) == len(cloud.pc_logits_histograms) == BLOCK_SIZE
+        )
+        rows = _decode(cloud.rows, "<u4").astype(np.int64)
+        positions = _decode(cloud.positions, "<u4").astype(np.int64)
+        coords = _decode(cloud.coords, "<f4").reshape(-1, BLOCK_SIZE).astype(np.float64)
+        want = contrib[rows, positions, g].detach().double().numpy()
+        axes = np.linalg.lstsq(coords - np.array(cloud.origin), want, rcond=None)[0]
+        np.testing.assert_allclose(np.linalg.norm(axes, axis=1), 1.0, rtol=1e-3)
+        logits = torch.as_tensor(axes) @ W_U
+        for k, table in enumerate(cloud.pc_logits_tables):
+            top = logits[k].topk(len(table.top_logits)).values.numpy()
+            bottom = (-logits[k]).topk(len(table.bottom_logits)).values.numpy()
+            np.testing.assert_allclose(table.top_logits, top, rtol=1e-3, atol=1e-4)
+            np.testing.assert_allclose(
+                table.bottom_logits, -bottom, rtol=1e-3, atol=1e-4
+            )
+            hist = cloud.pc_logits_histograms[k]
+            assert sum(hist.bar_heights) == W_U.shape[1]
+            assert len(set(hist.tick_vals)) == len(hist.tick_vals)
+        n_checked += 1
+    assert n_checked > 0
 
 
 def test_bsf_dashboard_end_to_end_jumprelu(
@@ -452,36 +500,6 @@ def test_bsf_dashboard_end_to_end_jumprelu(
     for fd in vis.feature_data_dict.values():
         for h in (fd.logits_histogram_data, fd.acts_histogram_data):
             assert len(set(h.tick_vals)) == len(h.tick_vals)
-
-    # The logits of each principal axis. A point's contribution is linear in its coordinates
-    # (relative to the origin), so the axes in model space are recovered from the points by least
-    # squares, then multiplied by the same unembedding as the mean direction.
-    W_U = get_logit_unembed(model).detach().double().cpu()
-    _, contrib, _ = _brute_force(sae, model, bsf_tokens)
-    n_checked = 0
-    for g in blocks:
-        cloud = vis.feature_data_dict[g].block_cloud_data
-        assert isinstance(cloud, BlockCloudData)
-        if cloud.n_points < 4 * BLOCK_SIZE:
-            continue
-        assert len(cloud.pc_logits_tables) == len(cloud.pc_logits_histograms) == BLOCK_SIZE
-        rows = _decode(cloud.rows, "<u4").astype(np.int64)
-        positions = _decode(cloud.positions, "<u4").astype(np.int64)
-        coords = _decode(cloud.coords, "<f4").reshape(-1, BLOCK_SIZE).astype(np.float64)
-        want = contrib[rows, positions, g].double().numpy()
-        axes = np.linalg.lstsq(coords - np.array(cloud.origin), want, rcond=None)[0]
-        np.testing.assert_allclose(np.linalg.norm(axes, axis=1), 1.0, rtol=1e-3)
-        logits = torch.as_tensor(axes) @ W_U
-        for k, table in enumerate(cloud.pc_logits_tables):
-            top = logits[k].topk(len(table.top_logits)).values.numpy()
-            bottom = (-logits[k]).topk(len(table.bottom_logits)).values.numpy()
-            np.testing.assert_allclose(table.top_logits, top, rtol=1e-3, atol=1e-4)
-            np.testing.assert_allclose(table.bottom_logits, -bottom, rtol=1e-3, atol=1e-4)
-            hist = cloud.pc_logits_histograms[k]
-            assert sum(hist.bar_heights) == W_U.shape[1]
-            assert len(set(hist.tick_vals)) == len(hist.tick_vals)
-        n_checked += 1
-    assert n_checked > 0
 
     out = tmp_path / "bsf.html"
     save_feature_centric_vis(vis, out)
@@ -535,6 +553,41 @@ def test_block_cloud_layout() -> None:
     names = [type(c).__name__ for col in with_cloud.columns.values() for c in col]
     assert names.index("BlockCloudConfig") == names.index("SequencesConfig") - 1
     assert with_cloud.with_block_cloud() is with_cloud
+
+
+def test_block_cloud_html_data_carries_pc_logits() -> None:
+    decode = lambda t: (
+        [f"t{i}" for i in t] if isinstance(t, list) else f"t{t}"
+    )  # noqa: E731
+    table = LogitsTableData(
+        bottom_token_ids=[3, 4],
+        bottom_logits=[-2.0, -1.0],
+        top_token_ids=[1, 2],
+        top_logits=[2.5, 1.25],
+    )
+    hist = LogitsHistogramData(
+        bar_heights=[1, 2], bar_values=[-0.5, 0.5], tick_vals=[0.0]
+    )
+    cfg = BlockCloudConfig()
+    empty = BlockCloudData(block=0, block_size=2)._get_html_data(cfg, decode, "x", 0)
+    assert "pcLogits" not in empty.js_data["blockCloudData"]["x"]
+
+    cloud = BlockCloudData(
+        block=0,
+        block_size=2,
+        pc_logits_tables=[table, table],
+        pc_logits_histograms=[hist, hist],
+    )
+    data = cloud._get_html_data(cfg, decode, "x", 0).js_data["blockCloudData"]["x"]
+    assert len(data["pcLogits"]) == 2
+    pc = data["pcLogits"][0]
+    # The same form as the standard logits table and histogram
+    assert [r["symbol"] for r in pc["posLogits"]] == ["t1", "t2"]
+    assert [r["value"] for r in pc["negLogits"]] == [-2.0, -1.0]
+    assert all(
+        r["color"].startswith("rgba(") for r in pc["posLogits"] + pc["negLogits"]
+    )
+    assert pc["hist"] == {"y": [1, 2], "x": [-0.5, 0.5], "ticks": [0.0]}
 
 
 def test_block_cloud_needs_a_bsf(

@@ -897,9 +897,7 @@ class BlockCloudData:
                         LogitsHistogramConfig(), decode_fn, id_suffix, column
                     ).js_data["logitsHistogramData"][id_suffix],
                 }
-                for table, hist in zip(
-                    self.pc_logits_tables, self.pc_logits_histograms
-                )
+                for table, hist in zip(self.pc_logits_tables, self.pc_logits_histograms)
             ]
         return HTML(
             html_data={column: html_str},
