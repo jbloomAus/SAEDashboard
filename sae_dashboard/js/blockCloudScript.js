@@ -13,7 +13,7 @@
     };
     const FLAG_TOP = 1;
     const BINS = 25;
-    const ROTATE_SPEED = 0.25; // radians per second about the vertical axis
+    const ROTATE_SPEED = 0.25; // radians per second: about the vertical axis in 3D, in the plane in 2D
 
     // Typed arrays from base64-encoded little-endian bytes
     function fromBase64(b64, dtype) {
@@ -279,6 +279,7 @@
             rotate: B >= 3,
             yaw: 0.6,
             pitch: 0.35,
+            roll: 0, // the 2D view's turn in its plane
             zoom: 1,
             hovered: -1,
             hoverFromPlot: false,
@@ -496,11 +497,9 @@
         strip.addEventListener("pointercancel", pickEnd);
 
         function showControls() {
-            rotateChip.textContent = is3d() ? "\u21bb rotate" : "2D view";
-            rotateChip.title = !is3d() ? "Rotation needs three PCs: click a third PC tile above"
-                : state.rotate ? "Stop rotating" : "Rotate";
-            rotateChip.classList.toggle("bc-on", state.rotate && is3d());
-            rotateChip.disabled = !is3d();
+            rotateChip.textContent = "\u21bb rotate";
+            rotateChip.title = state.rotate ? "Stop rotating" : is3d() ? "Rotate" : "Turn the 2D view in its plane";
+            rotateChip.classList.toggle("bc-on", state.rotate);
             colorChip.textContent = state.color === "pca" ? "color: pca" : "color: activation";
             colorChip.title = state.color === "pca"
                 ? "color = position: toward each shown PC's axis color on its positive side, the opposite hue on its negative side"
@@ -519,14 +518,6 @@
         canvas.style.height = `${H}px`;
         const g2 = canvas.getContext("2d");
         const tip = el("div", "bc-tip", wrap);
-        const hint = el("div", "bc-hint", wrap);
-        hint.textContent = "2D view: click a third PC tile above to rotate";
-        let hintTimer = 0;
-        function showHint() {
-            hint.classList.add("bc-show");
-            clearTimeout(hintTimer);
-            hintTimer = setTimeout(() => hint.classList.remove("bc-show"), 2500);
-        }
         const info = el("div", "bc-info", panel);
 
         // Display coordinates of the selected PCs (centred), colours and sizes
@@ -572,11 +563,14 @@
         }
 
         function camera() {
-            const yaw = is3d() ? state.yaw : 0, pitch = is3d() ? state.pitch : 0;
+            const yaw = is3d() ? state.yaw : 0, pitch = is3d() ? state.pitch : 0, roll = is3d() ? 0 : state.roll;
             const cy = Math.cos(yaw), syw = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+            const cr = Math.cos(roll), sr = Math.sin(roll);
             const s = scale * state.zoom, D = 3.5 * Math.min(W, H);
-            // (x, y, z) around the origin -> [screen x, screen y, depth (larger is nearer), perspective factor]
-            return (x, y, z) => {
+            // (x, y, z) around the origin -> [screen x, screen y, depth (larger is nearer), perspective factor].
+            // A 2D view (z = 0) turns in its plane by the roll; a 3D view orbits by the yaw and pitch.
+            return (x0, y0, z) => {
+                const x = cr * x0 - sr * y0, y = sr * x0 + cr * y0;
                 const x1 = cy * x + syw * z;
                 const z1 = -syw * x + cy * z;
                 const y2 = cp * y - sp * z1;
@@ -674,18 +668,21 @@
             }
         }
 
-        // Auto-rotate about the vertical axis, until the user drags or turns it off
+        // Auto-rotate (about the vertical axis in 3D, in the plane in 2D), until the user drags or turns it off
         let raf = 0, last = null;
         function loop(now) {
             raf = 0;
-            if (!canvas.isConnected || !state.rotate || !is3d()) { last = null; return; }
-            if (last !== null) state.yaw += ROTATE_SPEED * Math.min(0.1, (now - last) / 1000);
+            if (!canvas.isConnected || !state.rotate) { last = null; return; }
+            if (last !== null) {
+                const turn = ROTATE_SPEED * Math.min(0.1, (now - last) / 1000);
+                if (is3d()) state.yaw += turn; else state.roll += turn;
+            }
             last = now;
             draw();
             raf = requestAnimationFrame(loop);
         }
         function startLoop() {
-            if (!raf && state.rotate && is3d() && canvas.isConnected) {
+            if (!raf && state.rotate && canvas.isConnected) {
                 last = null;
                 raf = requestAnimationFrame(loop);
             }
@@ -738,7 +735,8 @@
             tip.style.top = `${Math.max(py - 26, 0)}px`;
         }
 
-        // Pointer: hover picks the nearest point, a drag rotates (and stops auto-rotate), a click pins.
+        // Pointer: hover picks the nearest point, a drag rotates (and stops auto-rotate), a click pins. In 2D a
+        // drag turns the plane about the view's centre, so the points under the cursor follow it round.
         // A drag is followed on the window, with the pointer captured, so it keeps working when the cursor
         // leaves the panel or the window, and the view stays where the drag left it.
         let drag = null;
@@ -761,9 +759,11 @@
                 state.yaw = drag.yaw + dx * 0.01;
                 state.pitch = Math.max(-1.5, Math.min(1.5, drag.pitch + dy * 0.01));
                 redraw();
-            } else if (drag.moved && !drag.hinted) {
-                drag.hinted = true;
-                showHint(); // a 2D view has nothing to rotate
+            } else if (drag.moved) {
+                const [px, py] = pos(e);
+                // screen y points down, so a clockwise sweep on screen is a negative turn of the plane
+                state.roll = drag.roll - (Math.atan2(py - H / 2, px - W / 2) - drag.angle);
+                redraw();
             }
         }
         function dragEnd(e) {
@@ -790,7 +790,9 @@
             if (drag) dragEnd({type: "missed", pointerId: drag.id});
             if (e.button !== 0) return;
             e.preventDefault(); // no text selection or native dragging
-            drag = {id: e.pointerId, x: e.clientX, y: e.clientY, yaw: state.yaw, pitch: state.pitch, moved: false};
+            const [px, py] = pos(e);
+            drag = {id: e.pointerId, x: e.clientX, y: e.clientY, yaw: state.yaw, pitch: state.pitch, roll: state.roll,
+                angle: Math.atan2(py - H / 2, px - W / 2), moved: false};
             try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* the window listeners still follow it */ }
             document.documentElement.classList.add("bc-dragging");
             window.addEventListener("pointermove", dragMove);
@@ -803,10 +805,13 @@
             const k = {ArrowLeft: [-0.12, 0], ArrowRight: [0.12, 0], ArrowUp: [0, -0.12], ArrowDown: [0, 0.12]}[e.key];
             if (!k) return;
             e.preventDefault();
-            if (!is3d()) { showHint(); return; }
             if (state.rotate) { state.rotate = false; showControls(); }
-            state.yaw += k[0];
-            state.pitch = Math.max(-1.5, Math.min(1.5, state.pitch + k[1]));
+            if (!is3d()) {
+                state.roll -= k[0] + k[1]; // left and up turn the plane anticlockwise, right and down clockwise
+            } else {
+                state.yaw += k[0];
+                state.pitch = Math.max(-1.5, Math.min(1.5, state.pitch + k[1]));
+            }
             redraw();
         });
         if (window.ResizeObserver) new ResizeObserver(() => redraw()).observe(canvas);
