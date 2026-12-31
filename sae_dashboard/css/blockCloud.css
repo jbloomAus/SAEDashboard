@@ -192,3 +192,30 @@ html.bc-dragging * {
     border-radius: 2px;
     border: 1px solid var(--sae-border);
 }
+/* Direction of the logits panels: the block's mean direction or one of its principal axes */
+.bc-dirs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 3px;
+    margin: 0 0 6px;
+    color: #6b7280;
+    font-size: 10px;
+}
+.bc-dirs .bc-dirs-label {
+    margin-right: 2px;
+}
+.bc-dirs .bc-chip {
+    background: #f9fafb;
+    border: 1px solid #e5e7eb;
+    border-radius: 3px;
+    color: #1f2937;
+    font-family: inherit;
+    font-size: 10px;
+    padding: 1px 5px;
+    cursor: pointer;
+}
+.bc-dirs .bc-chip.bc-on {
+    border-color: #2563eb;
+    color: #2563eb;
+}

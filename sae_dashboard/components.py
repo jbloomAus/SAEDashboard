@@ -806,6 +806,10 @@ class BlockCloudData:
         positions:  (n_points,) uint32, position in the prompt
         context:    (n_points, 2 * context_half + 1) int32 token ids around each point, -1
                     outside the prompt
+
+    ``pc_logits_tables`` and ``pc_logits_histograms`` hold the logits of each principal axis (one
+    entry per axis, its sign as in ``coords``), which the logits panels can show in place of the
+    block's mean direction.
     """
 
     block: int = 0
@@ -822,6 +826,8 @@ class BlockCloudData:
     context_half: int = 0
     explained_variance_ratio: list[float] = field(default_factory=list)
     origin: list[float] = field(default_factory=list)
+    pc_logits_tables: list[LogitsTableData] = field(default_factory=list)
+    pc_logits_histograms: list[LogitsHistogramData] = field(default_factory=list)
 
     def _get_html_data(
         self,
@@ -877,6 +883,24 @@ class BlockCloudData:
             "width": cfg.width,
             "height": cfg.height,
         }
+        if self.pc_logits_tables:
+            # In the same form as the standard logits table and histogram data
+            data["pcLogits"] = [
+                {
+                    **table._get_html_data(
+                        LogitsTableConfig(n_rows=len(table.top_logits)),
+                        decode_fn,
+                        id_suffix,
+                        column,
+                    ).js_data["logitsTableData"][id_suffix],
+                    "hist": hist._get_html_data(
+                        LogitsHistogramConfig(), decode_fn, id_suffix, column
+                    ).js_data["logitsHistogramData"][id_suffix],
+                }
+                for table, hist in zip(
+                    self.pc_logits_tables, self.pc_logits_histograms
+                )
+            ]
         return HTML(
             html_data={column: html_str},
             js_data={"blockCloudData": {id_suffix: data}},

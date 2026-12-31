@@ -120,6 +120,69 @@
         return e;
     }
 
+    // The logits panels show the block's mean direction; these chips switch them to one of its
+    // principal axes (+ = the side of the axis's label in the cloud). The PC views are drawn next
+    // to the standard panels, which are hidden while a PC is chosen and stay as they were.
+    function setupLogitDirections(idSuffix, d) {
+        const ids = [`bc-dirs-${idSuffix}`, `histogram-logits-${idSuffix}-pc`, `logits-table-${idSuffix}-pc`];
+        ids.forEach(id => document.getElementById(id)?.remove());
+        const hist = document.getElementById(`histogram-logits-${idSuffix}`);
+        const table = document.getElementById(`logits-table-${idSuffix}`);
+        if (!d.pcLogits || !d.pcLogits.length || (!hist && !table)) return;
+        const histTitle = hist && hist.previousElementSibling && hist.previousElementSibling.tagName === "H4"
+            ? hist.previousElementSibling : null;
+        // Above whichever logits panel comes first
+        const anchor = [histTitle || hist, table].filter(Boolean)
+            .sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1))[0];
+
+        const bar = document.createElement("div");
+        bar.id = ids[0];
+        bar.className = "bc-dirs";
+        anchor.parentNode.insertBefore(bar, anchor);
+        el("span", "bc-dirs-label", bar).textContent = "logits of:";
+        const after = (node, x) => node.parentNode.insertBefore(x, node.nextSibling);
+        const pcHist = hist ? document.createElement("div") : null;
+        if (pcHist) { pcHist.id = ids[1]; after(hist, pcHist); }
+        const pcTable = table ? document.createElement("div") : null;
+        if (pcTable) { pcTable.id = ids[2]; pcTable.className = table.className; after(table, pcTable); }
+
+        const chips = [];
+        const choose = k => {
+            chips.forEach((c, j) => c.classList.toggle("bc-on", j === k + 1));
+            const mean = k < 0;
+            for (const node of [hist, histTitle, table]) if (node) node.style.display = mean ? "" : "none";
+            for (const node of [pcHist, pcTable]) if (node) node.style.display = mean ? "none" : "";
+            if (mean) return;
+            const p = d.pcLogits[k], name = `PC${k + 1}`;
+            if (pcHist) {
+                pcHist.innerHTML = "";
+                const plot = el("div", hist.className, pcHist);
+                plot.id = `${ids[1]}-plot`;
+                plot.style.cssText = hist.style.cssText;
+                plot.style.display = "";
+                setupLogitsHistogram(plot.id, {...p.hist, title: `LOGITS OF THE BLOCK'S<br>${name} DIRECTION`});
+            }
+            if (pcTable) {
+                pcTable.innerHTML = "";
+                [{title: `TOWARD \u2212${name}`, dataKey: "negLogits", class: "negative"},
+                 {title: `TOWARD +${name}`, dataKey: "posLogits", class: "positive"}]
+                    .forEach(meta => setupLogitTables(pcTable.id, p, meta));
+            }
+        };
+        const chip = (text, tip, k) => {
+            const c = el("button", "bc-chip", bar);
+            c.type = "button";
+            c.textContent = text;
+            c.title = tip;
+            c.addEventListener("click", () => choose(k));
+            chips.push(c);
+        };
+        chip("mean", "The block's mean contribution direction (the standard panels)", -1);
+        d.pcLogits.forEach((_, k) => chip(`PC${k + 1}`,
+            `PC${k + 1}: ${(100 * (d.evr[k] || 0)).toFixed(1)}% of the variance. Positive logits are toward +PC${k + 1}.`, k));
+        choose(-1);
+    }
+
     // Hovering or clicking a token with a point (in any sequence) talks to the current block cloud.
     // These listeners are added once; `window.BLOCK_CLOUD` is replaced every time a feature is drawn.
     if (!window.BLOCK_CLOUD_LISTENERS) {
@@ -150,6 +213,7 @@
         title.title = "Each point is a token the block fires on, at the block's decoder contribution "
             + "there, in the principal axes of a uniform sample of the block's firings.";
 
+        setupLogitDirections(idSuffix, d);
         const panel = el("div", "bc-panel", root);
         panel.style.width = `${d.width}px`;
         if (!d.n) {

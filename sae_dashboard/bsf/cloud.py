@@ -26,7 +26,12 @@ from sae_dashboard.bsf.blocks import (
     decoder_bases,
     effective_W_dec,
 )
-from sae_dashboard.components import BlockCloudData, SequenceData
+from sae_dashboard.components import (
+    BlockCloudData,
+    LogitsHistogramData,
+    LogitsTableData,
+    SequenceData,
+)
 from sae_dashboard.components_config import BlockCloudConfig, SequencesConfig
 from sae_dashboard.feature_data import FeatureData
 
@@ -324,6 +329,9 @@ def attach_block_clouds(
     seq_cfg: Optional[SequencesConfig],
     show_first_token: bool,
     minibatch_size: int,
+    pc_logits: Optional[
+        Callable[[Tensor], tuple[list[LogitsTableData], list[LogitsHistogramData]]]
+    ] = None,
 ) -> None:
     """
     Builds the ``BlockCloudData`` of each block in a feature batch, and links the tokens of its
@@ -336,6 +344,8 @@ def attach_block_clouds(
         forward: Maps a ``(b, L)`` batch of token ids to the activations at the BSF's hook.
         tokens: The dashboard's tokens ``(n_rows, seq_len)`` (without the extra column that
             ``show_first_token`` adds to the sequence view).
+        pc_logits: Maps a block's principal axes, as unit directions at the BSF's hook
+            ``(block_size, d_in)``, to their logits tables and histograms. None leaves them out.
     """
     seq_len = tokens.shape[1]
     tokens_np = tokens.cpu().numpy()
@@ -364,7 +374,7 @@ def attach_block_clouds(
         minibatch_size,
     ).numpy()
 
-    _, R = decoder_bases(sae, encoder.blocks)  # type: ignore[arg-type]
+    Q, R = decoder_bases(sae, encoder.blocks)  # type: ignore[arg-type]
     R_np = R.cpu().numpy().astype(np.float64)
     f = "<f2" if cfg.coord_dtype == "float16" else "<f4"
 
@@ -405,6 +415,12 @@ def attach_block_clouds(
         rows_np = np.array(gidx, dtype=np.int64) // seq_len
         pos_np = np.array(gidx, dtype=np.int64) % seq_len
         total = float(variance.sum())
+        pc_tables: list[LogitsTableData] = []
+        pc_hists: list[LogitsHistogramData] = []
+        if pc_logits is not None:
+            # The principal axes in model space: rows of components are in the basis Q
+            axes = torch.as_tensor(components, dtype=Q.dtype, device=Q.device) @ Q[i].T
+            pc_tables, pc_hists = pc_logits(axes)
 
         feature_data_dict[g].block_cloud_data = BlockCloudData(
             block=int(g),
@@ -423,6 +439,8 @@ def attach_block_clouds(
             ],
             origin=[float(x) for x in (-center) @ components.T],
             n_fire=int(stats.n_fire[i]),
+            pc_logits_tables=pc_tables,
+            pc_logits_histograms=pc_hists,
         )
 
         # Link each shown token to its point

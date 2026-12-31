@@ -26,6 +26,7 @@ from sae_dashboard.components import (
     DecoderWeightsDistribution,
     FeatureTablesData,
     LogitsHistogramData,
+    LogitsTableData,
 )
 from sae_dashboard.data_parsing_fns import (
     get_features_table_data,
@@ -381,7 +382,12 @@ class SaeVisRunner:
             lap("sequences")
             if bsf:
                 self.attach_block_clouds(
-                    feature_data_dict, features, feature_data_generator, encoder, tokens
+                    feature_data_dict,
+                    features,
+                    feature_data_generator,
+                    encoder,
+                    tokens,
+                    W_U,
                 )
                 lap("block clouds")
 
@@ -487,6 +493,7 @@ class SaeVisRunner:
         feature_data_generator: FeatureDataGenerator,
         encoder: SAE,  # type: ignore
         tokens: Tensor,
+        W_U: Tensor,
     ) -> None:
         """Adds the block point clouds of a batch of BSF blocks to their feature data."""
         layout = self.cfg.feature_centric_layout
@@ -495,6 +502,24 @@ class SaeVisRunner:
         if layout.block_cloud_cfg is None:
             return
         assert block_stats is not None and block_encoder is not None
+        table_cfg, hist_cfg = layout.logits_table_cfg, layout.logits_hist_cfg
+
+        def pc_logits(
+            axes: Tensor,
+        ) -> tuple[list[LogitsTableData], list[LogitsHistogramData]]:
+            # The logits of each principal axis, as for the mean direction in the main panels
+            assert table_cfg is not None and hist_cfg is not None
+            resid = feature_data_generator._resid_dir(axes)
+            logits = einops.einsum(
+                resid.to(device=W_U.device, dtype=W_U.dtype),
+                W_U,
+                "axes d_model, d_model d_vocab -> axes d_vocab",
+            ).to(self.device)
+            hists = self.get_logits_histograms(logits, hist_cfg.n_bins)
+            for hist in hists:  # as for the mean direction's histogram
+                hist.tick_vals = list(dict.fromkeys(hist.tick_vals))
+            return get_logits_table_data_batch(logits, n_rows=table_cfg.n_rows), hists
+
         attach_block_clouds(
             feature_data_dict,
             blocks=features,
@@ -507,6 +532,11 @@ class SaeVisRunner:
             seq_cfg=layout.seq_cfg,
             show_first_token=self.cfg.show_first_token,
             minibatch_size=self.cfg.minibatch_size_tokens,
+            pc_logits=(
+                pc_logits
+                if table_cfg is not None and hist_cfg is not None
+                else None
+            ),
         )
 
     def get_ignore_tokens_mask(self, tokens: Tensor) -> Tensor:
