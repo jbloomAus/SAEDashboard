@@ -273,3 +273,18 @@ def test_feature_statistics_update():
 
 #     # Optionally, you can save the profiler results to a file
 #     prof.export_chrome_trace("feature_statistics_benchmark_trace.json")
+
+
+def test_feature_statistics_update_preserves_shared_quantiles():
+    torch.manual_seed(0)
+    data = torch.randn(12, 64)
+    single = FeatureStatistics.create(data)
+    merged = FeatureStatistics()
+    for start in range(0, 12, 4):
+        merged.update(FeatureStatistics.create(data[start : start + 4]))
+    assert len(merged.quantiles) == len(single.quantiles)
+    assert merged.quantiles == single.quantiles
+    q_single, p_single = single.get_quantile(torch.full((12,), 0.5))
+    q_merged, p_merged = merged.get_quantile(torch.full((12,), 0.5))
+    assert torch.allclose(q_single, q_merged)
+    assert torch.equal(p_single, p_merged)
