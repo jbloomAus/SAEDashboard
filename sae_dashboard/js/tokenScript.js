@@ -23,7 +23,7 @@ function removeLineHistogram(histogramID, shapeIndex) {
 }
 
 function generateTokHtmlElement(
-    parent, tok, tokID, uColor, bgColor, isBold, featAct, tokenLogit, lossEffect, posToks, posVal, negToks, negVal, permanentLine, hide, idSuffix, pointID,
+    parent, tok, tokID, uColor, bgColor, isBold, featAct, tokenLogit, lossEffect, posToks, posVal, negToks, negVal, permanentLine, hide, idSuffix, pointID, noLogits = false,
 ) {
     // Figure out if previous token was active (this affects the construction of the tooltip)
     let prevTokenActive = posToks.length + negToks.length > 0;
@@ -82,7 +82,9 @@ function generateTokHtmlElement(
     } else { 
 
         // First define the tooltip div (added to the parent element, i.e. it's a sibling of the token span)
-        let tooltipHeight = prevTokenActive ? 270 : 160;
+        // noLogits: the per-token logit effects and loss contributions were not computed, so the
+        // tooltip shows only the token and its activation
+        let tooltipHeight = noLogits ? 90 : (prevTokenActive ? 270 : 160);
         let tooltipWidth = prevTokenActive ? 350 : 250;
         let tooltipDiv = parent.append("div")
             .attr("class", "tooltip")
@@ -101,11 +103,15 @@ function generateTokHtmlElement(
         let firstTable = tableContainer.append("table");
         firstTable.append("tr").html(tokRow);
         firstTable.append("tr").html(featActRow);
-        firstTable.append("tr").html(lossRow);
-        tableContainer.append("br");
-        
+        if (!noLogits) {
+            firstTable.append("tr").html(lossRow);
+            tableContainer.append("br");
+        }
+
         // If previous token is active, we add logit table
-        if (prevTokenActive) {
+        if (noLogits) {
+            // nothing more to show
+        } else if (prevTokenActive) {
             
             // Create container for top & bottom logits tables
             let logitsTableContainer = tableContainer.append("div").attr("class", "half-width-container")
@@ -213,6 +219,7 @@ Object.entries(DATA.tokenData).forEach(([seqGroupID, seqGroupData]) => {
                 tokData["hide"] || false,           // do we suppress hoverdata for this token?
                 idSuffix,                           // suffix for the histogram ID which the hoverline will be added to
                 tokData["pt"],                      // index of this token's point in the block point cloud (BSFs)
+                seqGroupData.noLogits || false,     // per-token logit effects not computed: leave them out
             );
         });
     });

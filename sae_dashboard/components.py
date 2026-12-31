@@ -447,7 +447,8 @@ class SequenceData:
 
         # EXPERIMENT: let's just hardcode everything except feature acts to be 0's for now.
         # Prompt-centric data is computed from the prompt itself, so we keep it.
-        if not isinstance(cfg, PromptConfig):
+        logits_computed = isinstance(cfg, PromptConfig)
+        if not logits_computed:
             loss_contribution = [0.0 for _ in range(self.seq_len)]
             pos_ids = [[] for _ in range(self.seq_len)]
             neg_ids = [[] for _ in range(self.seq_len)]
@@ -587,6 +588,10 @@ class SequenceData:
             js_seq_group_data["idSuffix"] = id_suffix
             if title is not None:
                 js_seq_group_data["title"] = title
+            # The per-token logit effects and loss contributions were not computed (see above):
+            # the tooltips leave them out, rather than showing them as zero / inactive
+            if not logits_computed:
+                js_seq_group_data["noLogits"] = True
 
         return HTML(
             html_data={column: html_str},
