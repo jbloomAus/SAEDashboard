@@ -140,7 +140,6 @@
             if (hist && window.Plotly) Plotly.Plots.resize(hist);
             return;
         }
-        if (col) col.style.scrollbarGutter = "stable"; // a scrollbar appearing never narrows the panels
         // Above whichever logits panel comes first
         const anchor = [histTitle || hist, table].filter(Boolean)
             .sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1))[0];
@@ -237,6 +236,11 @@
         const root = document.getElementById(`block-cloud-${idSuffix}`);
         if (!root) return;
         root.innerHTML = "";
+        // Each column is as tall as its content. With the layout's fixed column height (750 px by
+        // default), the sequences and the logits column come out a few pixels taller in some
+        // browsers' fonts, and those columns show scroll bars.
+        for (const c of root.closest(".grid-container")?.querySelectorAll(".grid-column") || [])
+            c.style.maxHeight = "none";
         window.BLOCK_CLOUD = null;
 
         const title = el("h4", null, root);
