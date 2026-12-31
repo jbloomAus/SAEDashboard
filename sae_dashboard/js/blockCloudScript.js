@@ -123,14 +123,24 @@
     // The logits panels show the block's mean direction; these chips switch them to one of its
     // principal axes (+ = the side of the axis's label in the cloud). The PC views are drawn next
     // to the standard panels, which are hidden while a PC is chosen and stay as they were.
+    // Every panel that can be swapped in gets one width, measured once per block (the widest of
+    // the mean table, the PC tables and the chips), so choosing a PC never changes the column.
     function setupLogitDirections(idSuffix, d) {
         const ids = [`bc-dirs-${idSuffix}`, `histogram-logits-${idSuffix}-pc`, `logits-table-${idSuffix}-pc`];
         ids.forEach(id => document.getElementById(id)?.remove());
         const hist = document.getElementById(`histogram-logits-${idSuffix}`);
         const table = document.getElementById(`logits-table-${idSuffix}`);
-        if (!d.pcLogits || !d.pcLogits.length || (!hist && !table)) return;
         const histTitle = hist && hist.previousElementSibling && hist.previousElementSibling.tagName === "H4"
             ? hist.previousElementSibling : null;
+        // The standard panels may still carry the previous block's state (hidden, fixed width): reset
+        // them. A histogram drawn while hidden has Plotly's default width, so it is resized below.
+        for (const node of [hist, histTitle, table]) if (node) { node.style.display = ""; node.style.width = ""; }
+        const col = (hist || table)?.closest(".grid-column");
+        if (!d.pcLogits || !d.pcLogits.length || (!hist && !table)) {
+            if (hist && window.Plotly) Plotly.Plots.resize(hist);
+            return;
+        }
+        if (col) col.style.scrollbarGutter = "stable"; // a scrollbar appearing never narrows the panels
         // Above whichever logits panel comes first
         const anchor = [histTitle || hist, table].filter(Boolean)
             .sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1))[0];
@@ -146,6 +156,14 @@
         const pcTable = table ? document.createElement("div") : null;
         if (pcTable) { pcTable.id = ids[2]; pcTable.className = table.className; after(table, pcTable); }
 
+        const drawTable = k => {
+            const name = `PC${k + 1}`;
+            pcTable.innerHTML = "";
+            [{title: `TOWARD \u2212${name}`, dataKey: "negLogits", class: "negative"},
+             {title: `TOWARD +${name}`, dataKey: "posLogits", class: "positive"}]
+                .forEach(meta => setupLogitTables(pcTable.id, d.pcLogits[k], meta));
+        };
+        let width = 0;
         const chips = [];
         const choose = k => {
             chips.forEach((c, j) => c.classList.toggle("bc-on", j === k + 1));
@@ -153,21 +171,16 @@
             for (const node of [hist, histTitle, table]) if (node) node.style.display = mean ? "" : "none";
             for (const node of [pcHist, pcTable]) if (node) node.style.display = mean ? "none" : "";
             if (mean) return;
-            const p = d.pcLogits[k], name = `PC${k + 1}`;
             if (pcHist) {
                 pcHist.innerHTML = "";
                 const plot = el("div", hist.className, pcHist);
                 plot.id = `${ids[1]}-plot`;
                 plot.style.cssText = hist.style.cssText;
                 plot.style.display = "";
-                setupLogitsHistogram(plot.id, {...p.hist, title: `LOGITS OF THE BLOCK'S<br>${name} DIRECTION`});
+                plot.style.width = `${width}px`;
+                setupLogitsHistogram(plot.id, {...d.pcLogits[k].hist, title: `LOGITS OF THE BLOCK'S<br>PC${k + 1} DIRECTION`});
             }
-            if (pcTable) {
-                pcTable.innerHTML = "";
-                [{title: `TOWARD \u2212${name}`, dataKey: "negLogits", class: "negative"},
-                 {title: `TOWARD +${name}`, dataKey: "posLogits", class: "positive"}]
-                    .forEach(meta => setupLogitTables(pcTable.id, p, meta));
-            }
+            if (pcTable) drawTable(k);
         };
         const chip = (text, tip, k) => {
             const c = el("button", "bc-chip", bar);
@@ -180,7 +193,25 @@
         chip("mean", "The block's mean contribution direction (the standard panels)", -1);
         d.pcLogits.forEach((_, k) => chip(`PC${k + 1}`,
             `PC${k + 1}: ${(100 * (d.evr[k] || 0)).toFixed(1)}% of the variance. Positive logits are toward +PC${k + 1}.`, k));
+
+        // One width for every view: the widest natural width of the chips, the mean table and each
+        // PC table (measured hidden, before anything is painted)
+        const natural = node => {
+            const keep = [node.style.display, node.style.visibility, node.style.width];
+            node.style.display = "";
+            node.style.visibility = "hidden";
+            node.style.width = "max-content";
+            const w = node.getBoundingClientRect().width;
+            [node.style.display, node.style.visibility, node.style.width] = keep;
+            return w;
+        };
+        width = natural(bar);
+        if (table) width = Math.max(width, natural(table));
+        if (pcTable) d.pcLogits.forEach((_, k) => { drawTable(k); width = Math.max(width, natural(pcTable)); });
+        width = Math.ceil(width);
+        for (const node of [bar, table, pcTable, hist, pcHist]) if (node) node.style.width = `${width}px`;
         choose(-1);
+        if (hist && window.Plotly) Plotly.Plots.resize(hist);
     }
 
     // Hovering or clicking a token with a point (in any sequence) talks to the current block cloud.

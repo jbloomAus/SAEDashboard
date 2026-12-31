@@ -195,7 +195,7 @@ html.bc-dragging * {
 /* Direction of the logits panels: the block's mean direction or one of its principal axes */
 .bc-dirs {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
     gap: 3px;
     margin: 0 0 6px;
