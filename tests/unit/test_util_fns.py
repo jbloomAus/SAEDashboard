@@ -93,6 +93,19 @@ def test_RollingCorrCoef_corrcoef():
     assert torch.allclose(pearson, full_corrcoef[:10, 10:], atol=1e-5)
 
 
+def test_RollingCorrCoef_high_offset_and_constant_no_nan():
+    torch.manual_seed(42)
+    x = torch.full((4, 256), 1e4, dtype=torch.float32) + torch.randn(4, 256) * 1e-1
+    x[0] = 1e4
+    rcc = RollingCorrCoef(with_self=True)
+    for start in range(0, 256, 64):
+        rcc.update(x[:, start : start + 64], x[:, start : start + 64])
+    pearson, cossim = rcc.corrcoef()
+    assert not torch.isnan(pearson).any()
+    assert not torch.isnan(cossim).any()
+    assert pearson[0].abs().max().item() == 0.0
+
+
 def test_TopK_without_mask():
     topk = TopK(
         tensor=torch.arange(10) + 1,

@@ -1042,23 +1042,62 @@ class RollingCorrCoef:
         x = x.to(dtype=self.dtype, device=self.device)
         y = y.to(dtype=self.dtype, device=self.device)
 
-        # If this is the first update step, then we need to initialise the sums
-        if self.n == 0:
-            self.x_sum = torch.zeros(X, device=x.device, dtype=self.dtype)
-            self.xy_sum = torch.zeros(X, Y, device=x.device, dtype=self.dtype)
-            self.x2_sum = torch.zeros(X, device=x.device, dtype=self.dtype)
-            if not self.with_self:
-                self.y_sum = torch.zeros(Y, device=y.device, dtype=self.dtype)
-                self.y2_sum = torch.zeros(Y, device=y.device, dtype=self.dtype)
+        batch_n = x.shape[-1]
+        if batch_n == 0:
+            return
 
-        # Next, update the sums
-        self.n += x.shape[-1]
-        self.x_sum += einops.reduce(x, "X N -> X", "sum")
-        self.xy_sum += einops.einsum(x, y, "X N, Y N -> X Y")
-        self.x2_sum += einops.reduce(x**2, "X N -> X", "sum")
-        if not self.with_self:
-            self.y_sum += einops.reduce(y, "Y N -> Y", "sum")
-            self.y2_sum += einops.reduce(y**2, "Y N -> Y", "sum")
+        # Accumulate 1D means and centered sums of squares in float64 where supported
+        # (MPS lacks float64) so constant/high-offset vectors do not accrue rounding drift,
+        # while keeping the 2D cross-covariance matrix in self.dtype.
+        acc_dtype = torch.float64 if x.device.type != "mps" else self.dtype
+        x_acc = x.to(dtype=acc_dtype)
+        x_batch_mean = x_acc.mean(dim=-1)
+        x_centered_acc = x_acc - x_batch_mean.unsqueeze(-1)
+        x_batch_m2 = (x_centered_acc * x_centered_acc).sum(dim=-1)
+        x_centered = x_centered_acc.to(dtype=self.dtype)
+
+        if self.with_self:
+            y_batch_mean = x_batch_mean
+            y_centered = x_centered
+            y_batch_m2 = x_batch_m2
+        else:
+            y_acc = y.to(dtype=acc_dtype)
+            y_batch_mean = y_acc.mean(dim=-1)
+            y_centered_acc = y_acc - y_batch_mean.unsqueeze(-1)
+            y_batch_m2 = (y_centered_acc * y_centered_acc).sum(dim=-1)
+            y_centered = y_centered_acc.to(dtype=self.dtype)
+
+        xy_batch_cov = einops.einsum(x_centered, y_centered, "X N, Y N -> X Y")
+
+        # Update centered moments via Chan's parallel variance/covariance algorithm
+        if self.n == 0:
+            self.n = batch_n
+            self.x_mean = x_batch_mean
+            self.x_m2 = x_batch_m2
+            self.xy_cov = xy_batch_cov
+            if not self.with_self:
+                self.y_mean = y_batch_mean
+                self.y_m2 = y_batch_m2
+        else:
+            new_n = self.n + batch_n
+            scale = (self.n * batch_n) / new_n
+            delta_x = x_batch_mean - self.x_mean
+            self.x_mean = self.x_mean + delta_x * (batch_n / new_n)
+            self.x_m2 = self.x_m2 + x_batch_m2 + (delta_x * delta_x) * scale
+
+            if self.with_self:
+                delta_y = delta_x
+            else:
+                delta_y = y_batch_mean - self.y_mean
+                self.y_mean = self.y_mean + delta_y * (batch_n / new_n)
+                self.y_m2 = self.y_m2 + y_batch_m2 + (delta_y * delta_y) * scale
+
+            self.xy_cov = (
+                self.xy_cov
+                + xy_batch_cov
+                + (torch.outer(delta_x, delta_y) * scale).to(dtype=self.dtype)
+            )
+            self.n = new_n
 
     def corrcoef(
         self,
@@ -1066,25 +1105,29 @@ class RollingCorrCoef:
         """
         Computes the correlation coefficients between x and y, using the formulae given in the class docstring.
         """
-        # Get y_sum and y2_sum (to deal with the cases when with_self is True/False)
         if self.with_self:
-            self.y_sum = self.x_sum
-            self.y2_sum = self.x2_sum
+            y_mean = self.x_mean
+            y_m2 = self.x_m2
+        else:
+            y_mean = self.y_mean
+            y_m2 = self.y_m2
 
-        # Compute cosine sim
-        cossim_numer = self.xy_sum
-        cossim_denom = torch.sqrt(torch.outer(self.x2_sum, self.y2_sum)) + 1e-6
+        # Compute cosine sim from centered moments and means
+        x2_sum = self.x_m2 + self.n * (self.x_mean * self.x_mean)
+        y2_sum = y_m2 + self.n * (y_mean * y_mean)
+        cossim_numer = self.xy_cov + (
+            self.n * torch.outer(self.x_mean, y_mean)
+        ).to(dtype=self.dtype)
+        cossim_denom = (
+            torch.outer(torch.sqrt(x2_sum), torch.sqrt(y2_sum)).to(dtype=self.dtype)
+            + 1e-6
+        )
         cossim = cossim_numer / cossim_denom
 
-        # Compute pearson corrcoef
-        pearson_numer = self.n * self.xy_sum - torch.outer(self.x_sum, self.y_sum)
+        # Compute pearson corrcoef directly from centered moments
+        pearson_numer = self.xy_cov
         pearson_denom = (
-            torch.sqrt(
-                torch.outer(
-                    self.n * self.x2_sum - self.x_sum**2,
-                    self.n * self.y2_sum - self.y_sum**2,
-                )
-            )
+            torch.outer(torch.sqrt(self.x_m2), torch.sqrt(y_m2)).to(dtype=self.dtype)
             + 1e-6
         )
         pearson = pearson_numer / pearson_denom
